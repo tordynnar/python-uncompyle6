@@ -283,7 +283,8 @@ def customize_for_version(self, is_pypy, version):
             exec_stmt ::= expr exprlist DUP_TOP EXEC_STMT
             exec_stmt ::= expr exprlist EXEC_STMT
             """
-            self.write(self.indent, "exec ")
+            self.write_indent(node, compound=False)
+            self.write("exec ")
             self.preorder(node[0])
             if not node[1][0].isNone():
                 sep = " in "

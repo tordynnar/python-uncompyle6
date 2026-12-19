@@ -27,7 +27,9 @@ from uncompyle6.semantics.consts import (
     minint,
 )
 from uncompyle6.semantics.helper import find_code_node, flatten_list, print_docstring
+from uncompyle6.semantics.explicit_none import return_offset
 from uncompyle6.util import better_repr, get_code_name
+from uncompyle6.semantics.unfold import FoldedConst
 
 
 class NonterminalActions:
@@ -65,7 +67,14 @@ class NonterminalActions:
         assert store_node.kind.startswith("STORE_")
         iname = node[0].pattr  # import name
         sname = store_node.pattr  # store_name
-        if iname and iname == sname or iname.startswith(sname + "."):
+        # "import a.b" stores the top package "a" straight from IMPORT_NAME;
+        # "import a.b as a" walks down to the submodule (LOAD_ATTR, the
+        # "attributes" child) and stores that, so keep its "as" even though the
+        # names look alike.
+        has_attributes = len(node) == 3 and node[1] == "attributes"
+        if iname and iname == sname or (
+            iname.startswith(sname + ".") and not has_attributes
+        ):
             self.write(iname)
         else:
             self.write(iname, " as ", sname)
@@ -186,7 +195,8 @@ class NonterminalActions:
             self.write("\n\n")
 
         self.currentclass = str(class_name)
-        self.write(self.indent, "class ", self.currentclass)
+        self.write_indent(node)
+        self.write("class ", self.currentclass)
 
         self.print_super_classes(build_list)
         self.println(":")
@@ -217,10 +227,7 @@ class NonterminalActions:
         """
         if self.version >= (3, 0):
             return elem.pattr
-        data = elem.pattr
-        if isinstance(data, (float, complex)):
-            return better_repr(data, self.version)
-        return repr(data)
+        return better_repr(elem.pattr, self.version, self.FUTURE_UNICODE_LITERALS)
 
     def n_const_list(self, node: SyntaxTree):
         """
@@ -262,7 +269,12 @@ class NonterminalActions:
                     value = self.format_const(elem)
                 else:
                     value = elem.pattr
-                if elem.linestart is not None:
+                if self.line_mode:
+                    line = getattr(elem, "_lineset", None)
+                    n = line - self.written_line() if line is not None else 0
+                    if n > 0:
+                        sep = sep.rstrip() + "\n" * n + self.indent + INDENT_PER_LEVEL[:-1]
+                elif elem.linestart is not None:
                     if elem.linestart != self.line_number:
                         next_indent = self.indent + INDENT_PER_LEVEL[:-1]
                         line_len = len(next_indent)
@@ -296,7 +308,13 @@ class NonterminalActions:
                     assert elem.kind == "ADD_VALUE_VAR"
                     value = "%s" % elem.pattr
 
-                if elem.linestart is not None:
+                if self.line_mode:
+                    # inside brackets: a newline where an item had a line entry
+                    line = getattr(elem, "_lineset", None)
+                    n = line - self.written_line() if line is not None else 0
+                    if n > 0:
+                        sep = sep.rstrip() + "\n" * n + self.indent + INDENT_PER_LEVEL[:-1]
+                elif elem.linestart is not None:
                     if elem.linestart != self.line_number:
                         next_indent = self.indent + INDENT_PER_LEVEL[:-1]
                         line_len += len(next_indent)
@@ -554,7 +572,7 @@ class NonterminalActions:
         else:
             docstring = node[0].pattr
 
-        print_docstring(self, indent, docstring)
+        print_docstring(self, indent, docstring, node)
         self.prune()
 
     def n_elifelsestmtr(self, node: SyntaxTree):
@@ -572,7 +590,8 @@ class NonterminalActions:
                 self.default(node)
                 return
 
-        self.write(self.indent, "elif ")
+        self.write_indent(node)
+        self.write("elif ")
         self.preorder(node[0])
         self.println(":")
         self.indent_more()
@@ -607,7 +626,8 @@ class NonterminalActions:
         exec_stmt ::= expr exprlist DUP_TOP EXEC_STMT
         exec_stmt ::= expr exprlist EXEC_STMT
         """
-        self.write(self.indent, "exec ")
+        self.write_indent(node, compound=False)
+        self.write("exec ")
         self.preorder(node[0])
         if not node[1][0].isNone():
             sep = " in "
@@ -714,7 +734,8 @@ class NonterminalActions:
             self.default(node)
             return
 
-        self.write(self.indent, "if ")
+        self.write_indent(node)
+        self.write("if ")
         self.preorder(node[0])
         self.println(":")
         self.indent_more()
@@ -953,6 +974,18 @@ class NonterminalActions:
         self.indent_less()
         self.prune()  # stop recursing
 
+    def return_value_shown(self, node) -> bool:
+        """Whether a return statement writes its value: always, unless it is
+        None; then as self.return_none says (gen_source's returnNone): a bool
+        for the whole function, or the offsets of the returns to write it
+        for (see explicit_none)."""
+        if not self.is_return_none(node):
+            return True
+        rn = self.return_none
+        if isinstance(rn, frozenset):
+            return return_offset(node) in rn
+        return bool(rn)
+
     def n_return(self, node):
         if self.params["is_lambda"]:
             self.preorder(node[0])
@@ -961,7 +994,7 @@ class NonterminalActions:
             # One reason we worry over whether we use "return None" or "return"
             # is that inside a generator, "return None" is illegal.
             # Thank you, Python!
-            if self.return_none or not self.is_return_none(node):
+            if self.return_value_shown(node):
                 self.default(node)
             else:
                 self.template_engine(("%|return\n",), node)
@@ -999,8 +1032,9 @@ class NonterminalActions:
             self.preorder(node[0])
             self.prune()
         else:
-            self.write(self.indent, "return")
-            if self.return_none or not self.is_return_none(node):
+            self.write_indent(node, compound=False)
+            self.write("return")
+            if self.return_value_shown(node):
                 self.write(" ")
                 self.preorder(node[0])
             self.println()
@@ -1110,7 +1144,13 @@ class NonterminalActions:
         attr = node.attr
         data = node.pattr
         datatype = type(data)
-        if isinstance(data, float):
+        if isinstance(data, FoldedConst):
+            # a constant the Python 2 optimizer folded: print what it came from
+            if self.line_mode and getattr(node, "_linelist", None):
+                self.folded_lines(data.parts, node._linelist)
+            else:
+                self.write("(%s)" % data.text)
+        elif isinstance(data, float):
             self.write(better_repr(data, self.version))
         elif isinstance(data, complex):
             self.write(better_repr(data, self.version))
@@ -1127,8 +1167,11 @@ class NonterminalActions:
             # implicit e.g. in 'return' w/o params
             # pass
             self.write("None")
+        elif self.version < (3, 0) and isinstance(data, (str, bytes)):
+            # Python 2 str and unicode (UnicodeForPython3 is a str subclass)
+            self.write(better_repr(data, self.version, self.FUTURE_UNICODE_LITERALS))
         elif isinstance(data, tuple):
-            self.pp_tuple(data)
+            self.pp_tuple(data, getattr(node, "_linelist", None))
         elif isinstance(attr, bool):
             self.write(repr(attr))
         elif self.FUTURE_UNICODE_LITERALS:

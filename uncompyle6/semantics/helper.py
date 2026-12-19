@@ -98,7 +98,9 @@ def find_globals_and_nonlocals(node, globs, nonlocals, code, version):
 def find_none(node):
     for n in node:
         if isinstance(n, SyntaxTree):
-            if n not in ('return_stmt', 'return_if_stmt'):
+            # A `return None` is what we are deciding how to print, so it does
+            # not count; the grammar's node for it is now "return".
+            if n not in ('return', 'return_stmt', 'return_if_stmt'):
                 if find_none(n):
                     return True
         elif n.kind == 'LOAD_CONST' and n.pattr is None:
@@ -151,7 +153,22 @@ def is_lambda_mode(compile_mode: str) -> bool:
     return compile_mode in ("dictcomp", "genexpr", "lambda", "listcomp", "setcomp")
 
 
-def print_docstring(self, indent, docstring):
+def print_docstring(self, indent, docstring, node=None):
+    if getattr(self, "line_mode", False):
+        # Exact value, newlines kept real; a module or class docstring (node
+        # given) is an instruction whose line is the literal's last line.
+        from uncompyle6.semantics.linelayout import docstring_literal, node_line
+
+        text = docstring_literal(docstring, self.FUTURE_UNICODE_LITERALS)
+        line = node_line(node) if node is not None else None
+        if line is None or not self.place_statement(
+            node, False, line=line - text.count("\n")
+        ):
+            self._raw_write(indent)
+            self._ll["line_indent"] = indent
+        self._raw_write(text)
+        self.println()
+        return True
     if isinstance(docstring, bytes):
         docstring = docstring.decode("utf8", errors="backslashreplace")
 

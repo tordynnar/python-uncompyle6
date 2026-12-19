@@ -21,6 +21,9 @@ from uncompyle6.semantics.consts import TABLE_DIRECT
 #######################
 # Python 2.5+ Changes #
 #######################
+from uncompyle6.semantics.linelayout import node_line
+
+
 def customize_for_version25(self, version):
     ########################
     # Import style for 2.5+
@@ -43,14 +46,34 @@ def customize_for_version25(self, version):
     # FIXME: something doesn't smell right, since the semantics
     # are different. See test_fileio.py for an example that shows this.
     def tryfinallystmt(node):
-        if len(node[1][0]) == 1 and node[1][0][0] == "stmt":
-            if node[1][0][0][0] == "try_except":
-                node[1][0][0][0].kind = "tf_try_except"
-            if node[1][0][0][0] == "tryelsestmt":
-                node[1][0][0][0].kind = "tf_tryelsestmt"
+        body = node[1][0]
+        if len(body) == 1:
+            inner = body[0]
+            while inner in ("sstmt", "stmt") and len(inner) == 1:
+                inner = inner[0]
+            # Under line layout, only when the source had one statement: the
+            # inner try then starts on the outer one's line.
+            if inner in ("try_except", "tryelsestmt") and (
+                not self.line_mode or node_line(inner) == node_line(node)
+            ):
+                inner.kind = "tf_" + inner.kind
         self.default(node)
 
     self.n_tryfinallystmt = tryfinallystmt
+
+    # The grammar folds consecutive "import a" statements into one
+    # "import a, b". Under line layout, a continuation with a line entry of its
+    # own was a statement of its own: write it as one.
+    def n_import_cont(node):
+        if self.line_mode and node_line(node) is not None:
+            self.println()
+            self.write_indent(node, compound=False)
+            self.write("import ")
+            self.preorder(node[2])
+            self.prune()
+        self.default(node)
+
+    self.n_import_cont = n_import_cont
 
     def n_import_from(node):
         if node[0].pattr > 0:

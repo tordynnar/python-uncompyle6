@@ -174,6 +174,9 @@ from uncompyle6.semantics.parser_error import ParserError
 from uncompyle6.semantics.transform import TreeTransform, is_docstring
 from uncompyle6.show import maybe_show_tree
 from uncompyle6.util import better_repr
+from uncompyle6.semantics.unfold import annotate_folded
+from uncompyle6.semantics import linelayout
+from uncompyle6.semantics.linelayout import LineLayout
 
 
 def unicode(x):
@@ -206,7 +209,9 @@ class SourceWalkerError(Exception):
         return self.errmsg
 
 
-class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
+class SourceWalker(
+    GenericASTTraversal, NonterminalActions, ComprehensionMixin, LineLayout
+):
     """
     Class to traverse a Parse Tree of the bytecode instruction built from parsing to
     produce some sort of source text.
@@ -273,6 +278,10 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         self.debug_parser = dict(debug_parser)
         self.is_pypy = is_pypy
         self.linemap = {}
+        # Python 2.7: write each statement on its original line (linelayout).
+        self.line_mode = linelayout.enabled(version, is_pypy)
+        self._elif_block = None
+        self._ancestors = []
         self.line_number = 1
         self.linestarts = linestarts
         self.mod_globs = set()
@@ -413,6 +422,14 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
             self.write("\n" + indent_spaces + INDENT_PER_LEVEL[:-1])
         return self.line_number
 
+    # The line the decompiler believes the source is on, which it uses to
+    # break long collections. Under line layout only placement breaks lines, so
+    # it reads as a constant there.
+    line_number = property(
+        lambda s: 0 if s.line_mode else s._line_number,
+        lambda s, x: setattr(s, "_line_number", x),
+    )
+
     f = property(
         lambda s: s.params["f"],
         lambda s, x: s.params.__setitem__("f", x),
@@ -446,7 +463,16 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
             self.line_number = node.linestart
 
     def preorder(self, node=None):
-        super(SourceWalker, self).preorder(node)
+        self.continue_to(node)
+        if not self.line_mode:
+            super(SourceWalker, self).preorder(node)
+            return
+        # the nodes being written, outermost first (linelayout)
+        self._ancestors.append(node)
+        try:
+            super(SourceWalker, self).preorder(node)
+        finally:
+            self._ancestors.pop()
         self.set_pos_info(node)
 
     def indent_more(self, indent=TAB):
@@ -455,10 +481,29 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
     def indent_less(self, indent=TAB):
         self.indent = self.indent[: -len(indent)]
 
-    def traverse(self, node, indent=None, is_lambda=False):
+    def traverse(self, node, indent=None, is_lambda=False, bol=False, share=False):
+        """Render node into a new buffer and return its text; with share, into
+        the current one (returning ""), still as a scope of its own.
+
+        bol: the text will start a line (statements), not continue one
+        (line layout: see linelayout).
+        """
         self.param_stack.append(self.params)
         if indent is None:
             indent = self.indent
+        if share:
+            self.params = {
+                "_globals": {},
+                "_nonlocals": {},
+                "f": self.f,
+                "indent": indent,
+                "is_lambda": is_lambda,
+                "ll": self._ll,
+            }
+            self.preorder(node)
+            self.params = self.param_stack.pop()
+            return ""
+        ll = self.new_buffer_state(bol)
         p = self.pending_newlines
         self.pending_newlines = 0
         self.params = {
@@ -467,6 +512,7 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
             "f": StringIO(),
             "indent": indent,
             "is_lambda": is_lambda,
+            "ll": ll,
         }
         self.preorder(node)
         self.f.write("\n" * self.pending_newlines)
@@ -494,8 +540,7 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
                 break
 
         if self.pending_newlines > 0:
-            self.f.write("\n" * self.pending_newlines)
-            self.pending_newlines = 0
+            self._flush_pending()
 
         for i in out[::-1]:
             if i == "\n":
@@ -506,6 +551,7 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         if self.pending_newlines:
             out = out[: -self.pending_newlines]
         self.f.write(out)
+        self._note_written(out)
 
     def println(self, *data):
         if data and not (len(data) == 1 and data[0] == ""):
@@ -529,8 +575,15 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
                 "return", [SyntaxTree("return_expr", [NONE]), Token("RETURN_VALUE")]
             )
 
-    def pp_tuple(self, tup):
-        """Pretty print a tuple"""
+    def pp_tuple(self, tup, lines=None):
+        """Pretty print a tuple.
+
+        Under line layout, line breaks go only where the source had them:
+        lines, the lines a folded tuple constant spanned (linelayout).
+        """
+        if self.line_mode:
+            self.pp_tuple_lines(tup, lines or ())
+            return
         last_line = self.f.getvalue().split("\n")[-1]
         ll = len(last_line) + 1
         indent = " " * ll
@@ -539,7 +592,7 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         for item in tup:
             self.write(sep)
             ll += len(sep)
-            s = better_repr(item, self.version)
+            s = better_repr(item, self.version, self.FUTURE_UNICODE_LITERALS)
             ll += len(s)
             self.write(s)
             sep = ","
@@ -731,6 +784,10 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         fmt = entry[0]
         arg = 1
         i = 0
+        # The first %| starts the statement: put it on its line (linelayout).
+        placed = not self.line_mode
+        if self.line_mode:
+            fmt = self.elif_form(fmt, entry, startnode)
 
         m = escape.search(fmt)
         while m:
@@ -752,7 +809,11 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
                 self.indent_less()
             elif typ == "|":
                 self.line_number += 1
-                self.write(self.indent)
+                if placed:
+                    self.write_indent()
+                else:
+                    placed = True
+                    self.write_indent(startnode, compound="%+" in fmt)
             # Used mostly on the LHS of an assignment
             # BUILD_TUPLE_n is pretty printed and may take care of other uses.
             elif typ == ",":
@@ -800,6 +861,10 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
                         {index} is invalid; has only {len(node)} entries
                         """
                     )
+                if self.line_mode and node[index] is self._elif_block:
+                    # elif_form: this block's if statement is written as elif
+                    self._elif_block = None
+                    self._ll["elif_next"] = True
                 self.preorder(node[index])
 
                 arg += 1
@@ -1051,7 +1116,11 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         first_stmt = ast[0]
 
         if ast[0] == "docstring":
-            self.println(self.traverse(ast[0]))
+            if self.line_mode:
+                # straight to the output, so it can be placed on its line
+                self.preorder(ast[0])
+            else:
+                self.println(self.traverse(ast[0]))
             del ast[0]
             first_stmt = ast[0]
 
@@ -1127,7 +1196,7 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
                     docstring = ast[i][0][0][0][0].pattr
                 except Exception:
                     docstring = code.co_consts[0]
-                if print_docstring(self, indent, docstring):
+                if print_docstring(self, indent, docstring, ast[i]):
                     self.println()
                     del ast[i]
 
@@ -1144,9 +1213,16 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
                 parent_index = -1
             return_locals = return_locals_parent[parent_index]
             if return_locals == RETURN_LOCALS:
+                tail = linelayout.node_line(return_locals) if self.line_mode else None
                 if self.hide_internal:
                     del return_locals_parent[parent_index]
                     pass
+                if tail is not None:
+                    # A trailing pass: it compiles to nothing, but left its
+                    # line on the closing LOAD_LOCALS.
+                    pass_node = SyntaxTree("pass", [])
+                    pass_node._ll_line = tail
+                    ast.append(SyntaxTree("sstmt", [SyntaxTree("stmt", [pass_node])]))
                 pass
             # else:
             #    print stmt[-1]
@@ -1193,7 +1269,21 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
             self.println(self.indent, "pass")
         else:
             self.customize(customize)
-            self.text = self.traverse(ast, is_lambda=is_lambda)
+            if self.line_mode and not is_lambda and old_name is not None:
+                # A nested body: straight into the output, so its statements
+                # are placed against the lines already written.
+                self.text = self.traverse(ast, share=True)
+                self.name = old_name
+                self.return_none = rn
+                return
+            self.text = self.traverse(ast, is_lambda=is_lambda, bol=not is_lambda)
+            if self.line_mode and not is_lambda:
+                # as is: write() would fold the leading newlines that place
+                # the first statement
+                self._raw_write(self.text)
+                self.name = old_name
+                self.return_none = rn
+                return
             # In a formatted string using "lambda",  we should not add "\n".
             # For example in:
             #    f'{(lambda x:x)("8")!r}'
@@ -1217,6 +1307,11 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         # FIXME: DRY with fragments.py
 
         # assert isinstance(tokens[0], Token)
+
+        # Python 2: print constants the optimizer folded as their expressions.
+        annotate_folded(tokens, code, self.version)
+        if self.line_mode:
+            linelayout.tag_tokens(tokens, code)
 
         if is_lambda:
             for t in tokens:
@@ -1293,6 +1388,8 @@ class SourceWalker(GenericASTTraversal, NonterminalActions, ComprehensionMixin):
         self.maybe_show_tree(transform_tree, phase="after")
 
         del ast  # Save memory
+        if self.line_mode:
+            linelayout.restore_trailing_pass(transform_tree)
         return transform_tree
 
     def _get_mapping(self, node):
@@ -1420,7 +1517,7 @@ def code_deparse(
                 pass
             pass
         if first_stmt == "docstring":
-            print_docstring(deparsed, "", co.co_consts[0])
+            print_docstring(deparsed, "", co.co_consts[0], first_stmt)
             del stmts[0]
         if stmts[-1] == RETURN_NONE:
             stmts.pop()  # remove last node

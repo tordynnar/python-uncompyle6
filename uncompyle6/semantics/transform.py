@@ -323,6 +323,10 @@ class TreeTransform(GenericASTTraversal, object):
             "ifelsestmtc",
             "ifpoplaststmtl",
         ):
+            if len_n > 1 and n[0].kind != "ifpoplaststmtl":
+                # "else: if ...: ..." with more statements after the if in the
+                # else block: not an elif (the rest would leave the else)
+                return node
             n = n[0]
             if n.kind == "ifpoplaststmtl":
                 old_stmts = n[2]

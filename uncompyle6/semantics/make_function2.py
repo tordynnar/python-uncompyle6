@@ -24,6 +24,14 @@ from xdis import code_has_star_arg, code_has_star_star_arg, iscode
 
 from uncompyle6.parser import ParserError as ParserError2
 from uncompyle6.scanner import Code
+from uncompyle6.semantics.final_else import fix_final_else
+from uncompyle6.semantics.linelayout import (
+    node_line,
+    flatten_returning_else,
+    drop_implicit_return,
+    merge_conditional_returns,
+)
+from uncompyle6.semantics.explicit_none import first_explicit_none
 from uncompyle6.semantics.helper import (
     find_all_globals,
     find_globals_and_nonlocals,
@@ -110,19 +118,47 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
     indent = self.indent
 
     # build parameters
-    params = [
-        build_param(ast, name, default)
-        for name, default in zip_longest(paramnames, defparams, fillvalue=None)
-    ]
-    params.reverse()  # back to correct order
+    pairs = list(zip_longest(paramnames, defparams, fillvalue=None))
+    pairs.reverse()  # back to correct order
+    if self.line_mode:
+        # Written in order, each default where its line entry puts it: render
+        # a default only once the text before it is written, so that its own
+        # continuation lines count from the right place.
+        params = None
+    else:
+        params = [build_param(ast, name, default) for name, default in pairs]
 
+    star = None
     if code_has_star_arg(code):
-        params.append("*%s" % code.co_varnames[argc])
+        star = "*%s" % code.co_varnames[argc]
+        if params is not None:
+            params.append(star)
         argc += 1
+
+    def write_params():
+        for k, (name, default) in enumerate(pairs):
+            if k:
+                self.write(",")
+            line = node_line(default) if default else None
+            n = line - self.written_line() if line is not None else 0
+            if n > 0:
+                # inside a def's parentheses a newline will do; a lambda
+                # has none
+                brk = " \\\n" if is_lambda else "\n"
+                self.write(brk * n + self.indent + "    ")
+            elif k:
+                self.write(" ")
+            self.write(build_param(ast, name, default))
+        if star:
+            self.write(", " if pairs else "", star)
 
     # dump parameter list (with default values)
     if is_lambda:
-        self.write("lambda ", ", ".join(params))
+        if params is None:
+            self.write("lambda ")
+            write_params()
+        else:
+            self.write("lambda ", ", ".join(params))
         # If the last statement is None (which is the
         # same thing as "return None" in a lambda) and the
         # next to last statement is a "yield". Then we want to
@@ -141,6 +177,9 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
                 ast_expr = ast_expr[0]
             ast[-1] = ast_expr
             pass
+    elif params is None:
+        self.write("(")
+        write_params()
     else:
         self.write("(", ", ".join(params))
 
@@ -190,14 +229,35 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
     # Python 2 doesn't support the "nonlocal" statement
     assert self.version >= (3, 0) or not nonlocals
 
-    for g in sorted((all_globals & self.mod_globs) | globals):
-        self.println(self.indent, "global ", g)
+    if self.line_mode:
+        # No bytecode, so no line of its own: written with the first statement
+        # (linelayout.write_indent).
+        names = sorted((all_globals & self.mod_globs) | globals)
+        if names:
+            self._ll["globals"] = (self.indent, "global " + ", ".join(names))
+    else:
+        for g in sorted((all_globals & self.mod_globs) | globals):
+            self.println(self.indent, "global ", g)
     self.mod_globs -= all_globals
+    fix_final_else(self, ast, code)
+    merge_conditional_returns(self, ast)
+    flatten_returning_else(self, ast, code)
+    drop_implicit_return(self, ast)
     has_none = "None" in code.co_names
-    rn = has_none and not find_none(ast)
+    # In a Python 2 generator "return None" is a SyntaxError: keep it bare there.
+    rn = has_none and not find_none(ast) and not code.co_flags & 0x20
+    if self.version[:2] == (2, 7) and not code.co_flags & 0x20:
+        # 2.7: exactly the return whose None co_names shows was written out
+        first = first_explicit_none(code, self.version, self.is_pypy)
+        rn = frozenset([first] if first is not None else [])
     self.gen_source(
         ast, code.co_name, code._customize, is_lambda=is_lambda, returnNone=rn
     )
+    if self.line_mode and self._ll.get("globals"):
+        # no statement took it: after the body
+        body_indent, decl = self._ll.pop("globals")
+        self._raw_write(body_indent + decl)
+        self.println()
 
     code._tokens = None  # save memory
     code._customize = None  # save memory

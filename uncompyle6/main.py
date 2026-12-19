@@ -105,9 +105,23 @@ def decompile(
     # store final output stream for case of error
     real_out = out or sys.stdout
 
+    # With line layout (Python 2.7) the code keeps the original's line
+    # numbers, so the header, but for a coding line, goes after it.
+    from uncompyle6.semantics import linelayout
+
+    header_last = (
+        linelayout.enabled(bytecode_version, is_pypy)
+        and not mapstream
+        and not do_fragments
+    )
+    header = []
+
     def write(s):
         s += "\n"
-        real_out.write(s)
+        if header_last and not s.startswith("# -*- coding:"):
+            header.append(s)
+        else:
+            real_out.write(s)
 
     assert iscode(co), f"""{co} does not smell like code"""
 
@@ -180,6 +194,8 @@ def decompile(
             )
             pass
         real_out.write("\n")
+        for s in header:
+            real_out.write(s)
         return deparsed
     except SourceWalkerError as e:
         # deparsing failed
