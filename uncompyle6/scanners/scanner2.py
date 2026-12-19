@@ -465,6 +465,21 @@ class Scanner2(Scanner):
                             or offset not in self.not_continue
                         ):
                             op_name = "CONTINUE"
+                    # "if c: pass" ending a loop's body: the if's closing
+                    # jump, threaded to the loop's head like the test's,
+                    # then the loop's own jump back (a continue would have
+                    # both after it)
+                    prev = self.prev[offset]
+                    if (
+                        op_name == "CONTINUE"
+                        and self.code[prev] in (self.opc.POP_JUMP_IF_FALSE, self.opc.POP_JUMP_IF_TRUE)
+                        and self.get_target(prev) == target
+                        and offset + 6 < len(self.code)
+                        and self.code[offset + 3] == self.opc.JUMP_ABSOLUTE
+                        and self.get_target(offset + 3) == target
+                        and self.code[offset + 6] == self.opc.POP_BLOCK
+                    ):
+                        op_name = "JUMP_BACK"
 
             elif op == self.opc.LOAD_GLOBAL:
                 if offset in self.load_asserts:

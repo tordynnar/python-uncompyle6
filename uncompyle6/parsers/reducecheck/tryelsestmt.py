@@ -29,8 +29,19 @@ def tryelsestmt(self, lhs, n, rule, ast, tokens, first, last):
                 offsets.append(t.offset)
         end = max(offsets) if offsets else None
         if else_start is not None and end is not None:
-            for t in _clause_exits(except_handler):
+            exits = _clause_exits(except_handler)
+            for t in exits:
                 if else_start < t < end:
+                    return True
+            # ...and one past the else's end: the else runs on to there (but
+            # for jumps, which the optimizer threads the exits through)
+            forward = [t for t in exits if t > end]
+            if forward and last < len(tokens):
+                nxt = tokens[last]
+                if (
+                    nxt.off2int() < min(forward)
+                    and not nxt.kind.startswith(("COME_FROM", "JUMP", "CONTINUE", "RETURN"))
+                ):
                     return True
 
     if except_handler == "except_handler_else":

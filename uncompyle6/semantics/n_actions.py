@@ -611,9 +611,15 @@ class NonterminalActions:
 
         if len(return_stmts_node) != 2:
             self.default(node)
+            return
 
         for n in return_stmts_node[0]:
-            if not (n[0] == "ifstmt" and n[0][1][0] == "return_if_stmts"):
+            if not (
+                isinstance(n, SyntaxTree)
+                and len(n)
+                and n[0] == "ifstmt"
+                and n[0][1][0] == "return_if_stmts"
+            ):
                 self.default(node)
                 return
 

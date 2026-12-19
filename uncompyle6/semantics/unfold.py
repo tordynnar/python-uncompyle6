@@ -115,6 +115,20 @@ def _same(a, b) -> bool:
     return type(a) is type(b) and (a == b or (a != a and b != b))
 
 
+def _int_kind_fits(args, value) -> bool:
+    """For ints: whether Python 2 (32-bit) gives value's kind, int or long,
+    for an operation on args: a long if any operand is, or on overflow."""
+    if not (isinstance(value, int) and all(isinstance(a, int) for a in args)):
+        return True
+    if any(type(a) is bool for a in args + (value,)):
+        return True
+    any_long = any(_is_long(a) for a in args)
+    if _is_long(value):
+        return any_long or not -(2 ** 31) <= int(value) < 2 ** 31
+    # an int: no long operand (a 64-bit build keeps big results ints)
+    return not any_long
+
+
 def _types_fit(sym, a, b, value) -> bool:
     """Whether a sym b could give value, by type alone."""
     if isinstance(value, NUMBER):
@@ -180,6 +194,12 @@ def folded_constants(code, version) -> dict:
                     i = None
                 if i is not None and i < j:
                     tuple_items.add(i)
+                if isinstance(item, tuple):
+                    # the optimizer appends each folded tuple anew: every
+                    # copy before j may be this item
+                    tuple_items.update(
+                        i for i in range(j) if type(consts[i]) is tuple and consts[i] == item
+                    )
     unused = [
         k for k in range(len(consts))
         if k not in first_use and k not in reserved and k not in tuple_items
@@ -187,6 +207,10 @@ def folded_constants(code, version) -> dict:
     ]
 
     unused_set = set(unused)
+    entered_early = {
+        j for j in first_use
+        if j + 1 in first_use and first_use[j + 1] < first_use[j] and isinstance(consts[j], NUMBER)
+    }
     foldable = [j for j in range(len(consts)) if j not in reserved and isinstance(consts[j], FOLDABLE)]
     op_rank = {sym: r for r, (sym, _) in enumerate(UNARY + BINARY)}
     memo = {}
@@ -224,13 +248,14 @@ def folded_constants(code, version) -> dict:
         memo[k] = []  # no cycles
         value = consts[k]
         out = []
-        if isinstance(value, FOLDABLE):
+        if isinstance(value, FOLDABLE) and value != ():
+            # (an empty tuple: the optimizer appends one per "()")
             pool = [j for j in unused if j < k]
             if not isinstance(value, tuple) and len(foldable) <= 400 and (
                 late_before(k) or k in unused_set
                 # a duplicate: the compiler shares equal constants, so only
                 # folding appends a second
-                or any(_same(consts[j], value) for j in range(k))
+                or any(type(consts[j]) is type(value) and _same(consts[j], value) for j in range(k))
             ):
                 # k is first used before constants that precede it in the
                 # table (only the optimizer appends out of order), or never
@@ -240,17 +265,22 @@ def folded_constants(code, version) -> dict:
             numbers = [j for j in foldable if j < k]
             for sym, fn in UNARY:
                 for a in pool:
-                    if _same(_apply(fn, consts[a]), value):
+                    if _same(_apply(fn, consts[a]), value) and _int_kind_fits((consts[a],), value):
                         out.extend((sym, ta) for ta in operand_trees(a))
             # One operand may be a constant the code also uses elsewhere
             # (folding appends the result whatever its operands); the other,
             # left unused, is what shows there was a fold.
             for sym, fn in BINARY:
                 pairs = {(a, b) for a in pool for b in numbers} | {(a, b) for a in numbers for b in pool}
+                start = len(out)
                 for a, b in sorted(pairs):
+                    if len(out) - start > 64:
+                        break  # (each operator gets its share)
                     if not _types_fit(sym, consts[a], consts[b], value):
                         continue
-                    if _same(_apply(fn, consts[a], consts[b]), value):
+                    if _same(_apply(fn, consts[a], consts[b]), value) and _int_kind_fits(
+                        (consts[a], consts[b]), value
+                    ):
                         # The optimizer folds only a run of constants: a
                         # binary fold on the right of another never chains.
                         out.extend(
@@ -259,8 +289,6 @@ def folded_constants(code, version) -> dict:
                             for tb in operand_trees(b)
                             if not (tb[0] == "fold" and len(tb[2]) == 3)
                         )
-                if len(out) > 64:
-                    break
         if _is_long(value) and -(2 ** 31) <= int(value) < 2 ** 31:
             # a long that a 32-bit int holds: some operand, or some step
             # (one that overflowed), was a long
@@ -275,7 +303,14 @@ def folded_constants(code, version) -> dict:
     def operand_trees(j):
         trees = [("leaf", j)]
         if j in unused_set:
-            trees.extend(("fold", j, t) for t in candidates(j)[:16])
+            found = candidates(j)
+            trees.extend(("fold", j, t) for t in found[:16])
+            # and those using a constant that came into the table early
+            # (with a fold, before the next constant, first used before it)
+            trees.extend(
+                ("fold", j, t) for t in found[16:64]
+                if any(x in entered_early for x in leaves(t))
+            )
         return trees
 
     def expanded(tree):
@@ -367,7 +402,15 @@ def folded_constants(code, version) -> dict:
     # explainable, and the referenced ones are first used in index order.
     tail, k = {}, len(consts) - 1
     last_use = None
-    while k >= 0 and (k in first_use or k in unused):
+    def item_fold(k):
+        # a tuple item not otherwise used: a fold whose result went into a
+        # folded tuple ("(60 + 94, 0)"), or the tuple's own literal item
+        return (
+            k in tuple_items and k not in first_use and k not in reserved
+            and isinstance(consts[k], FOLDABLE)
+        )
+
+    while k >= 0 and (k in first_use or k in unused or item_fold(k)):
         if consts[k] is None and "None" in getattr(code, "co_names", ()) and k not in reserved:
             # the optimizer's own None (for the name None), appended among
             # the folds
@@ -394,6 +437,41 @@ def folded_constants(code, version) -> dict:
     # fold) entered the table with the first fold using it, and they enter in
     # source order, as the folds do: choose the folds together, consuming
     # the most leftovers in order, then each the best scored.
+    # An item fold needs an appended tuple before it in the run: else it
+    # is the literal item, compiled before the run.
+    items = sorted(j for j in tail if item_fold(j))
+    for j in items:
+        if not any(isinstance(consts[i], tuple) for i in range(k + 1, j)):
+            for i in [i for i in tail if i <= j]:
+                del tail[i]
+            k = j
+    # Each item fold goes into the nearest tuple after it holding its value,
+    # and enters the table with that tuple's first use.
+    item_in = {}
+    taken = set()
+    for j in sorted(
+        j for j in tail
+        if item_fold(j)
+        or (j in unused_set and tail[j] is not None and not isinstance(consts[j], tuple))
+    ):
+        for t in range(j + 1, len(consts)):
+            c = consts[t]
+            if not isinstance(c, tuple) or t not in first_use:
+                continue
+            # only the first item: a fold leaves NOPs before its result,
+            # which keep the items before it from folding into the tuple
+            pos = [
+                p for p, x in enumerate(c[:1])
+                if (t, p) not in taken and _same(_as_value(x), consts[j])
+            ]
+            if pos:
+                taken.add((t, pos[0]))
+                item_in[j] = (t, pos[0])
+                first_use[j] = first_use[t]
+                break
+        else:
+            if item_fold(j):
+                del tail[j]
     folds = sorted(j for j in tail if j in first_use and tail[j] is not None)
     # A used constant can be a leftover too: one that entered the table
     # early (a later constant, not a fold, is first used before it).
@@ -466,9 +544,9 @@ def folded_constants(code, version) -> dict:
                     # unused one may not
                     q = position[mine[-1]] + 1 if mine else p
                     passed = [x for x in lefts[p:q] if x not in mine]
-                    c = (cost + rank - 10 * sum(1 for x in mine if x in sure)
+                    c = (cost + rank - 100 * sum(1 for x in mine if x in sure)
                          + 1000 * sum(1 for x in passed if x in unused_set)
-                         + 50 * sum(1 for x in mine if x in sure
+                         + 150 * sum(1 for x in mine if x in sure
                                     and not window(x)[0] <= first_use[j] <= window(x)[1]))
                     key = (q, done | expanded(t))
                     if key not in nxt or c < nxt[key][0]:
@@ -530,7 +608,22 @@ def folded_constants(code, version) -> dict:
     def parts(k):
         return render(tail[k])
 
-    return {k: (parts(k), prec(tail[k])) for k in tail if k in first_use}
+    out = {k: (parts(k), prec(tail[k])) for k in tail if k in first_use and k not in item_in}
+    by_tuple = {}
+    for j, (t, p) in item_in.items():
+        if tail.get(j) is not None:
+            by_tuple.setdefault(t, {})[p] = render(tail[j])
+    for t, at in by_tuple.items():
+        pieces = [(False, "(")]
+        for p, x in enumerate(shown[t]):
+            if p:
+                pieces.append((False, ", "))
+            pieces += at.get(p) or [(True, better_repr(x, version))]
+        if len(shown[t]) == 1:
+            pieces.append((False, ","))
+        pieces.append((False, ")"))
+        out[t] = (pieces, 0)
+    return out
 
 
 def annotate_folded(tokens, code, version) -> None:

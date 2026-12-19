@@ -47,6 +47,28 @@ def or_check(self, lhs, n, rule, ast, tokens, first, last):
                 k += 1
             if k < n and not tokens[k].kind.startswith(("POP_JUMP_IF", "JUMP_IF_")):
                 return True
+            if k < n and tokens[k].kind.startswith("JUMP_IF_"):
+                # in a value, a's jump comes from the optimizer threading a
+                # value or through a later and/or: it lands right after one
+                before = None
+                for t in tokens:
+                    if t.kind.startswith("COME_FROM"):
+                        continue
+                    if t.off2int() >= jump_true.attr:
+                        break
+                    before = t
+                if before is None or not before.kind.startswith(("JUMP_IF_", "POP_JUMP_IF")):
+                    return True
+            # a's jump, true, goes where the test's final false jump does
+            # not: to the body, right after it (unless the optimizer
+            # threaded it through a jump starting the body)
+            if (
+                k + 1 < n
+                and tokens[k] == "POP_JUMP_IF_FALSE"
+                and not tokens[k + 1].kind.startswith(("JUMP", "COME_FROM", "CONTINUE"))
+                and jump_true.attr != tokens[k + 1].off2int()
+            ):
+                return True
 
         # FIXME: use instructions for all of this
         if jmp_true_target < first_offset:

@@ -465,7 +465,7 @@ def merge_conditional_returns(walker, node) -> None:
         while inner.kind in ("sstmt", "stmt") and len(inner) == 1:
             inner = inner[0]
         merged = None
-        if inner == "ifelsestmtr_noelse":
+        if inner in ("ifelsestmtr_noelse", "ifelsestmtr"):
             merged = _merged(inner[0], _only_return(inner[1]), _only_return(inner[-1]))
         if merged is not None:
             node[i] = merged
@@ -580,19 +580,27 @@ def flatten_returning_else(walker, ast, code) -> None:
         child = node[i]
         rest = [
             c for c in node[i + 1:]
-            if not isinstance(c, Token) and not c.kind.lower().startswith(("come_from", "jmp", "jump"))
+            if not isinstance(c, Token)
+            and not c.kind.lower().lstrip("_").startswith(("come_from", "jmp", "jump"))
         ]
         kind = node.kind
         if kind == "_ifstmts_jump":
             return ends  # the if's body (ifstmt counted its jump)
+        if (
+            (kind == "for_block" or (kind.startswith("while") and i > 0))
+            and not rest and is_list(child)
+        ):
+            return 1  # a loop's body ends in its jump back
         if kind.startswith(("if", "elif")):
             if i == 0:
                 return 0  # the test
             if rest:
                 return 1  # a then body before an else
+            # (an if/elif chain's last child is the chain's rest, counting
+            # its own jump; a lone elif's body ends in its jump, as an if's)
             has_else = (
                 ("else" in kind and not kind.endswith("noelse"))
-                or kind.startswith(("ifelif", "elif"))
+                or kind.startswith(("ifelif", "elifelif"))
             )
             return ends if has_else else ends + 1
         if is_list(node) or kind in _GROUPS or kind in ("else_suite", "else_suitec"):

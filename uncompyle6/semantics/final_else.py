@@ -290,7 +290,8 @@ def _clause_exits(handlers):
             continue
         if n.kind.startswith(("while", "for", "try")) and n is not handlers:
             continue
-        if n.kind.startswith("except_suite") and len(n):
+        if (n.kind.startswith("except_suite") or n.kind == "except") and len(n):
+            # (a bare "except:" holds its statements and closing jump itself)
             last = n[-1]
             while isinstance(last, SyntaxTree) and len(last) == 1:
                 last = last[0]

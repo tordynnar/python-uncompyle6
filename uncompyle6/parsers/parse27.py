@@ -119,6 +119,12 @@ class Python27Parser(Python2Parser):
                              RETURN_END_IF come_froms return_expr RETURN_VALUE
         sstmt ::= return_if_exp_or RETURN_LAST
 
+        # "return a if c else b": the optimizer turned its jump to the
+        # return into a return (told from "if c: return a" by its lines)
+        stmt ::= return_if_exp
+        return_if_exp ::= if_exp_ret RETURN_VALUE
+        sstmt ::= return_if_exp RETURN_LAST
+
         expr_jitop ::= expr JUMP_IF_TRUE_OR_POP
         or         ::= expr_jitop expr COME_FROM
         and        ::= expr JUMP_IF_FALSE_OR_POP expr COME_FROM
@@ -292,9 +298,11 @@ class Python27Parser(Python2Parser):
         # a "while 1" whose body's test leaves the loop: for the kinds not
         # checked before, only those checks run (_own_checks_only)
         self._own_checks_only = set()
-        if "while1stmt" not in self.check_reduce:
-            self.check_reduce["while1stmt"] = "tokens"
-            self._own_checks_only.add("while1stmt")
+        for kind in ("while1stmt", "forelsestmt", "forelselaststmt", "forelselaststmtl",
+                     "return_if_exp"):
+            if kind not in self.check_reduce:
+                self.check_reduce[kind] = "tokens"
+                self._own_checks_only.add(kind)
         for kind in ("iflaststmt", "ifstmtl", "elifstmt", "ifelsestmtl",
                      "ifelsestmtr", "elifelsestmt", "ifelifstmt", "elifelifstmt",
                      "elifelsestmtr", "iflaststmtl", "ifelsestmt", "ifelsestmtc"):
@@ -346,6 +354,38 @@ class Python27Parser(Python2Parser):
             and getattr(jmp, "kind", "") == "POP_JUMP_IF_FALSE"
         )
 
+    @staticmethod
+    def _and_targets_differ(testexpr) -> bool:
+        """Whether the and-chain that is an if's whole test has a false jump
+        going elsewhere than the test's own: an "and" jumps, when false, where
+        the whole test does; the operand belongs to an enclosing if's test."""
+        if not isinstance(testexpr, SyntaxTree) or testexpr.kind != "testexpr" or not len(testexpr):
+            return False
+        test = testexpr[0]
+        if test.kind != "testfalse" or len(test) < 2:
+            return False
+
+        def jump_of(node):
+            while isinstance(node, SyntaxTree) and len(node) == 1:
+                node = node[0]
+            if getattr(node, "kind", "") == "POP_JUMP_IF_FALSE":
+                return node.pattr
+            return None
+
+        want = jump_of(test[1])
+        if want is None:
+            return False
+        expr = test[0]
+        while True:
+            while isinstance(expr, SyntaxTree) and expr.kind == "expr" and len(expr) == 1:
+                expr = expr[0]
+            if getattr(expr, "kind", "") != "and" or len(expr) < 3:
+                return False
+            got = jump_of(expr[1])
+            if got is not None and got != want:
+                return True
+            expr = expr[2]
+
     def reduce_is_invalid(self, rule, ast, tokens, first, last):
         if rule[0] in getattr(self, "_own_checks_only", ()):
             invalid = False
@@ -366,12 +406,60 @@ class Python27Parser(Python2Parser):
                         return True
         if (
             not invalid
+            and rule[0].startswith("ifelsestmt")
+            and len(rule[1]) > 3
+            and rule[1][2] == "JUMP_FORWARD"
+            and ast is not None
+        ):
+            # the then block's jump goes past the else: no more of it there
+            try:
+                end = int(ast[2].pattr)
+            except (TypeError, ValueError):
+                end = None
+            if end is not None:
+                for t in tokens[first:last]:
+                    if not t.kind.startswith("COME_FROM") and t.off2int() >= end:
+                        return True
+        if not invalid and rule[0] == "return_if_exp":
+            # the values start no line of their own (one starting a line is
+            # an if's return; a lineless last return, the implicit one)
+            if any(t.linestart for t in tokens[first + 1:last] if not t.kind.startswith("COME_FROM")):
+                return True
+            k = first
+            while k < last and tokens[k].kind != "RETURN_END_IF":
+                k += 1
+            k += 1
+            while k < last and tokens[k].kind.startswith("COME_FROM"):
+                k += 1
+            if k >= last or tokens[k].linestart:
+                return True
+        if not invalid and rule[0].startswith("forelse") and tokens[first] == "SETUP_LOOP":
+            # the loop, else included, ends at SETUP_LOOP's target
+            try:
+                end = int(tokens[first].pattr)
+            except (TypeError, ValueError):
+                end = None
+            if end is not None:
+                for t in tokens[first:last]:
+                    if not t.kind.startswith("COME_FROM") and t.off2int() >= end:
+                        return True
+                # ...and no sooner, but for a jump there (the optimizer
+                # moved the target past it)
+                if (
+                    last < len(tokens)
+                    and tokens[last].off2int() < end
+                    and tokens[last].kind not in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK", "CONTINUE")
+                    and not tokens[last].kind.startswith("COME_FROM")
+                ):
+                    return True
+        if (
+            not invalid
             and ast is not None
             and rule[0].startswith(("if", "elif"))
             and rule[1]
             and rule[1][0] == "testexpr"
             and not getattr(self, "unoptimized", False)
-            and self._lone_not_test(ast[0])
+            and (self._lone_not_test(ast[0]) or self._and_targets_differ(ast[0]))
         ):
             return True
 
