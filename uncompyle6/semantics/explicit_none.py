@@ -61,6 +61,10 @@ def first_explicit_none(code, version, is_pypy=False):
             i += 1
     # a try/finally's or with's own None, right before its handler
     none_loads = [o for o in none_loads if o + 3 not in handlers]
+    if code.co_flags & 0x20:
+        # a generator's return takes no value: its None was never written
+        ret = opc.opmap["RETURN_VALUE"]
+        none_loads = [o for o in none_loads if o + 3 >= n or co[o + 3] != ret]
     k = code.co_names.index("None")
     before = [first_use[j] for j in range(k) if j in first_use]
     after = [first_use[j] for j in range(k + 1, len(code.co_names)) if j in first_use]

@@ -93,7 +93,10 @@ class ComprehensionMixin:
         self.write(" for ")
         self.preorder(store)
         self.write(" in ")
+        # an or_test: a conditional or lambda goes in parentheses
+        p_in, self.prec = self.prec, 27
         self.preorder(collection)
+        self.prec = p_in
         if list_if:
             self.preorder(list_if)
         self.prec = p
@@ -218,7 +221,9 @@ class ComprehensionMixin:
         else:
             iter_expr = node[-3]
         assert iter_expr in ("expr", "get_aiter"), iter_expr
+        p_in, self.prec = self.prec, 27
         self.preorder(iter_expr)
+        self.prec = p_in
         self.preorder(tree[iter_index])
         self.prec = p
 
@@ -511,7 +516,9 @@ class ComprehensionMixin:
 
         self.write(" in ")
         if comp_for:
+            p_in, self.prec = self.prec, 27
             self.preorder(comp_for)
+            self.prec = p_in
         else:
             try:
                 node[in_node_index]
@@ -519,7 +526,9 @@ class ComprehensionMixin:
                 from trepan.api import debug
 
                 debug()
+            p_in, self.prec = self.prec, 27
             self.preorder(node[in_node_index])
+            self.prec = p_in
 
         # Here is where we handle nested list iterations.
         if tree == "list_comp" and self.version != (3, 0):

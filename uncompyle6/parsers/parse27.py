@@ -294,6 +294,10 @@ class Python27Parser(Python2Parser):
         self.check_reduce["while1elsestmt"] = "AST"
         self.check_reduce["for"] = "tokens"
         self.check_reduce["ifstmt"] = "AST"
+        if "testtrue" not in self.check_reduce:
+            self.check_reduce["testtrue"] = "tokens"
+        if "compare_chained" not in self.check_reduce:
+            self.check_reduce["compare_chained"] = "AST"
         # an if whose test is a lone "not x; POP_JUMP_IF_FALSE" (_lone_not_test),
         # a "while 1" whose body's test leaves the loop: for the kinds not
         # checked before, only those checks run (_own_checks_only)
@@ -311,6 +315,41 @@ class Python27Parser(Python2Parser):
                 self._own_checks_only.add(kind)
 
         return
+
+    @staticmethod
+    def _loop_has_else(tokens, first, last) -> bool:
+        """Whether the loop set up at first ends past its POP_BLOCK: a loop
+        with no else ends right after it (unless a jump is there, which the
+        optimizer threads the SETUP_LOOP through)."""
+        k = min(last, len(tokens)) - 1
+        while k > first and tokens[k] != "POP_BLOCK":
+            k -= 1
+        if k <= first or k + 1 >= len(tokens):
+            return False
+        setup = tokens[first]
+        end = setup.off2int() + 3 + setup.attr
+        after = tokens[k + 1]
+        while after.kind.startswith("COME_FROM") and k + 2 < len(tokens):
+            k += 1
+            after = tokens[k + 1]
+        if after.kind in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK", "CONTINUE"):
+            return False
+        return end > after.off2int()
+
+    @staticmethod
+    def _test_leaves_loop(ast, tokens) -> bool:
+        """Whether an if's test jumps, when false, to its loop's POP_BLOCK:
+        only the loop's own test does (an if in the body jumps back to the
+        loop's top, the optimizer threading its jump to the JUMP_BACK)."""
+        if ast is None or not len(ast) or ast[0] != "testexpr":
+            return False
+        test = ast[0][0]
+        if test != "testfalse" or len(test) < 2 or not test[1].kind.startswith("jmp_"):
+            return False
+        jump = test[1][0]
+        if jump != "POP_JUMP_IF_FALSE":
+            return False
+        return any(t == "POP_BLOCK" and t.offset == jump.attr for t in tokens)
 
     @staticmethod
     def _test_jumps_inside(testexpr, tokens, last) -> bool:
@@ -420,6 +459,24 @@ class Python27Parser(Python2Parser):
                 for t in tokens[first:last]:
                     if not t.kind.startswith("COME_FROM") and t.off2int() >= end:
                         return True
+        if not invalid and rule == ("testtrue", ("expr", "jmp_true")):
+            # A test's POP_JUMP_IF_TRUE the scanner took for an or's (its
+            # COME_FROM sits before the target, not on it) ends no if's test
+            jmp = tokens[last - 1]
+            if jmp.kind == "POP_JUMP_IF_TRUE" and isinstance(jmp.attr, int):
+                for k in range(last, len(tokens)):
+                    t = tokens[k]
+                    if t.kind.startswith("COME_FROM"):
+                        if t.attr == jmp.offset and t.off2int() != jmp.attr:
+                            # on the conditional jump right before the target
+                            at = k + 1
+                            while at < len(tokens) and tokens[at].kind.startswith("COME_FROM"):
+                                at += 1
+                            return at < len(tokens) and tokens[at].kind.startswith(
+                                ("POP_JUMP_IF_", "JUMP_IF_")
+                            )
+                    elif t.off2int() >= jmp.attr:
+                        break
         if not invalid and rule[0] == "return_if_exp":
             # the values start no line of their own (one starting a line is
             # an if's return; a lineless last return, the implicit one)
@@ -472,6 +529,21 @@ class Python27Parser(Python2Parser):
         if invalid:
             return invalid
 
+        if rule == ("ifelsestmtc", ("testexpr", "c_stmts_opt", "JUMP_ABSOLUTE", "else_suitec")):
+            # the then part jumps forward past the statement after the else:
+            # that statement is the else's own ("else: a; b", not "else: a"
+            # and then "b")
+            k = last
+            while k < n - 1 and tokens[k].kind.startswith("COME_FROM"):
+                k += 1
+            after = tokens[k]
+            if (
+                ast[2].attr > after.off2int() > tokens[first].off2int()
+                and not after.kind.startswith(("JUMP", "POP_JUMP", "RETURN", "CONTINUE"))
+                and after.kind not in ("POP_BLOCK", "END_FINALLY", "BREAK_LOOP", "POP_EXCEPT")
+            ):
+                return True
+
         if lhs == "for" and tokens[first] == "SETUP_LOOP":
             # a loop whose block reaches past its POP_BLOCK has an else
             for k in range(last - 1, first, -1):
@@ -503,7 +575,7 @@ class Python27Parser(Python2Parser):
                 while off in by_offset and off not in seen:
                     seen.add(off)
                     t = by_offset[off]
-                    if t.kind not in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK"):
+                    if t.kind not in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK", "CONTINUE"):
                         break
                     off = target(t)
                 return off
@@ -557,6 +629,24 @@ class Python27Parser(Python2Parser):
                     break
                 pass
             pass
+        elif lhs == "iflaststmtl" and self._test_leaves_loop(ast, tokens):
+            return True
+        elif lhs == "compare_chained" and ast is not None and ast[-1] == "_come_froms":
+            # its come-froms are its own jumps': one from a jump before it
+            # ends an "and"/"or" the chain is the last operand of
+            start = tokens[first].off2int()
+
+            def come_froms(node):
+                for n in node:
+                    if hasattr(n, "kind") and n.kind.startswith("COME_FROM"):
+                        yield n
+                    elif not hasattr(n, "pattr") and len(n):
+                        yield from come_froms(n)
+
+            if any(
+                isinstance(c.attr, int) and c.attr < start for c in come_froms(ast[-1])
+            ):
+                return True
         elif rule == ("iflaststmtl", ("testexpr", "c_stmts")):
             testexpr = ast[0]
             if testexpr[0] in ("testfalse", "testtrue"):
@@ -575,6 +665,23 @@ class Python27Parser(Python2Parser):
                     pass
                 pass
             pass
+        elif rule == ("and", ("expr", "JUMP_IF_FALSE_OR_POP", "expr", "COME_FROM")):
+            # The optimizer threads a false jump only through jumps that keep
+            # it false: one past the "and" means the "and" goes on ("b and
+            # (c or d)", not "(b and c) or d"), unless what follows it jumps
+            # on false there too ("a and b and c").
+            jump = ast[1]
+            if jump.attr > ast[3].off2int():
+                i = last
+                while i < len(tokens) and tokens[i] == "COME_FROM":
+                    i += 1
+                if i >= len(tokens):
+                    return True
+                after = tokens[i]
+                return not (
+                    after in ("JUMP_IF_FALSE_OR_POP", "POP_JUMP_IF_FALSE")
+                    and after.attr == jump.attr
+                )
         elif rule == ("list_if_not", ("expr", "jmp_true", "list_iter")):
             jump_inst = ast[1][0]
             jump_offset = jump_inst.attr
@@ -593,6 +700,13 @@ class Python27Parser(Python2Parser):
                 or tokens[last].pattr == jmp_true.pattr
             )
 
+        elif (
+            rule[0] == "whilestmt"
+            and rule[1][0] == "SETUP_LOOP"
+            and rule[1][-2:] in (("POP_BLOCK", "_come_froms"), ("POP_BLOCK", "\\e__come_froms"))
+            and self._loop_has_else(tokens, first, last)
+        ):
+            return True
         elif rule[0] == "whilestmt" and rule[1][0:-2] == (
             "SETUP_LOOP",
             "testexpr",
@@ -606,7 +720,8 @@ class Python27Parser(Python2Parser):
                 i -= 1
             return tokens[i].attr != tokens[i - 1].attr
         elif rule[0] == "if_exp_true":
-            return (first) > 0 and tokens[first - 1] == "POP_JUMP_IF_FALSE"
+            # right after a test's jump: the branches of "a if (not) c else b"
+            return (first) > 0 and tokens[first - 1] in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE")
 
         return False
 

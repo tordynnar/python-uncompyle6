@@ -45,6 +45,25 @@ def _raw(b) -> bytes:
     return b.encode("latin-1") if isinstance(b, str) else bytes(b)
 
 
+def _unused_freevars(code):
+    """co_freevars the code never loads, stores or passes on."""
+    raw = _raw(code.co_code)
+    ncell = len(code.co_cellvars)
+    used = set()
+    i = 0
+    # LOAD_CLOSURE, LOAD_DEREF, STORE_DEREF
+    deref = {135, 136, 137}
+    while i < len(raw):
+        op = raw[i]
+        if op >= 90:
+            if op in deref:
+                used.add(raw[i + 1] | (raw[i + 2] << 8))
+            i += 3
+        else:
+            i += 1
+    return [v for n, v in enumerate(code.co_freevars) if ncell + n not in used]
+
+
 def make_function2(self, node, is_lambda, nested=1, code_node=None):
     """
     Dump function definition, doc string, and function body.
@@ -247,6 +266,20 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
     # Python 2 doesn't support the "nonlocal" statement
     assert self.version >= (3, 0) or not nonlocals
 
+    if not code.co_flags & 0x1 and not is_lambda:
+        # unoptimized (a bare exec, an import *): a global it does not
+        # declare is loaded by LOAD_NAME, so each LOAD_GLOBAL was declared
+        from uncompyle6.parsers.treenode import SyntaxTree as _Node
+
+        def loaded_globals(node):
+            for n in node:
+                if isinstance(n, _Node):
+                    loaded_globals(n)
+                elif getattr(n, "kind", None) == "LOAD_GLOBAL":
+                    globals.add(n.pattr)
+
+        loaded_globals(ast)
+
     if self.line_mode:
         # No bytecode, so no line of its own: written with the first statement
         # (linelayout.write_indent).
@@ -278,6 +311,69 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
     merge_conditional_returns(self, ast)
     flatten_returning_else(self, ast, code)
     drop_implicit_return(self, ast)
+    if self.line_mode and self.version[:2] == (2, 7) and ast == "stmts":
+        # A line entry past the code's end: a "return" after the last one,
+        # which the optimizer removed (RETURN_VALUE, LOAD_CONST, RETURN_VALUE)
+        from uncompyle6.semantics.linelayout import set_points
+
+        raw = _raw(code.co_code)
+        pts = set_points(code)
+        if len(pts) > 1 and pts[-1][0] == len(raw) and raw[-1:] == b"S":
+            from uncompyle6.semantics.pysource import SyntaxTree as _Tree
+
+            marker = _Tree("dead_return", [])
+            marker._ll_line = pts[-1][1][-1]
+            ast.append(_Tree("sstmt", [_Tree("stmt", [marker])]))
+    if self.version[:2] == (2, 7) and code.co_freevars and ast == "stmts":
+        # A free variable the code never uses: only a reference the compiler
+        # dropped as dead code ("if 0: dummy(x)") made it one
+        unused = _unused_freevars(code)
+        if unused:
+            from uncompyle6.semantics.pysource import SyntaxTree as _Tree
+
+            # it takes the place of the pass or bare return ending the body
+            # (the implicit return's line is the if's), or comes last
+            def tokens_of(node):
+                if hasattr(node, "pattr"):
+                    yield node
+                else:
+                    for c in node:
+                        yield from tokens_of(c)
+
+            def bare(node):
+                # pass, or "return" / "return None"
+                return node.kind in ("pass", "dead_return") or all(
+                    t.kind in ("RETURN_VALUE", "RETURN_LAST", "RETURN_END_IF")
+                    or (t.kind == "LOAD_CONST" and t.pattr is None)
+                    for t in tokens_of(node)
+                )
+
+            holder = ast
+            while len(holder) and not hasattr(holder[-1], "pattr") and holder[-1].kind in (
+                "stmts", "_stmts"
+            ):
+                holder = holder[-1]
+            last = holder[-1] if len(holder) else None
+            inner = last
+            while inner is not None and not hasattr(inner, "pattr") and inner.kind in ("sstmt", "stmt"):
+                inner = inner[0]
+            marker = _Tree("if0_ref", [])
+            marker._names = unused
+            if (
+                inner is not None and not hasattr(inner, "pattr")
+                and inner.kind in ("pass", "return", "return_stmt", "dead_return")
+                and bare(inner)
+            ):
+                line = getattr(inner, "_ll_line", None)
+                if line is None and inner.kind != "dead_return":
+                    from uncompyle6.semantics.linelayout import node_line as _line_of
+
+                    line = _line_of(inner)
+                if line is not None:
+                    marker._ll_line = line
+                holder[-1] = _Tree("sstmt", [_Tree("stmt", [marker])])
+            else:
+                ast.append(_Tree("sstmt", [_Tree("stmt", [marker])]))
     has_none = "None" in code.co_names
     # In a Python 2 generator "return None" is a SyntaxError: keep it bare there.
     rn = has_none and not find_none(ast) and not code.co_flags & 0x20

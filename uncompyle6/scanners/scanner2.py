@@ -1302,6 +1302,7 @@ class Scanner2(Scanner):
                             self.fixed_jumps[offset] = rtarget
                             if (
                                 self.version[:2] == (2, 7)
+                                and code[pre_rtarget] != self.opc.RETURN_VALUE
                                 and self.insts[
                                     self.offset2inst_index[pre[pre_rtarget]]
                                 ].is_jump_target

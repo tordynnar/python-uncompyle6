@@ -426,7 +426,8 @@ TABLE_DIRECT = {
 
     "lc_body": ("",),  # ignore when recursing
     "list_iter": ("%c", 0),
-    "list_for": (" for %c in %c%c", 2, 0, 3),
+    # the iterable is an or_test (2.x): a conditional or lambda in parentheses
+    "list_for": (" for %c in %p%c", 2, (0, "expr", 27), 3),
     "list_if": (" if %p%c", (0, "expr", 27), 2),
     "list_if_not": (" if not %p%c", (0, "expr", PRECEDENCE["unary_not"]), 2),
 

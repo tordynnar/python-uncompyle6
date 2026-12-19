@@ -149,7 +149,7 @@ def customize_for_version(self, is_pypy, version):
         if (2, 4) <= version <= (2, 6):
             self.TABLE_DIRECT.update({"comp_for": (" for %c in %c", 3, 1)})
         else:
-            self.TABLE_DIRECT.update({"comp_for": (" for %c in %c%c", 2, 0, 3)})
+            self.TABLE_DIRECT.update({"comp_for": (" for %c in %p%c", 2, (0, "expr", 27), 3)})
 
         if version >= (2, 5):
             from uncompyle6.semantics.customize25 import customize_for_version25

@@ -30,6 +30,7 @@ from uncompyle6.semantics.helper import find_code_node, flatten_list, print_docs
 from uncompyle6.semantics.explicit_none import return_offset
 from uncompyle6.util import better_repr, get_code_name
 from uncompyle6.semantics.unfold import FoldedConst
+from uncompyle6.semantics.linelayout import _max_line
 
 
 class NonterminalActions:
@@ -138,7 +139,24 @@ class NonterminalActions:
             self.prec += 1
             self.prune()
             return
-        self.preorder(node[0])
+        left = node[0]
+        inner = left[0] if left == "expr" and len(left) == 1 else left
+        if (
+            self.line_mode
+            and not self._at_line_start()
+            and getattr(inner, "kind", "").startswith("bin_op")
+            and _max_line(left, None) > self.written_line()
+        ):
+            # The left operand goes on to a later line, so this operator
+            # would too: Python 2 would give the whole operation that line
+            # (the late operator case above, which the original did not
+            # have). In parentheses the operand is no part of the chain.
+            p = self.prec
+            self.prec = -10
+            self.preorder(left)
+            self.prec = p
+        else:
+            self.preorder(left)
         self.write(" ")
         self.preorder(node[-1])
         self.write(" ")
@@ -203,7 +221,11 @@ class NonterminalActions:
             and build_class[-3][0] == "load_closure"
         ):
             subclass_code = build_class[-3][1].attr
-            class_name = build_class[-3][0][0].pattr
+            # (the name the class is built with: load_closure's is a cell's)
+            if build_class[0] == "LOAD_CONST":
+                class_name = build_class[0].pattr
+            else:
+                class_name = build_class[-3][0][0].pattr
         elif hasattr(node[0][0], "pattr"):
             subclass_code = build_class[-3][1].attr
             class_name = node[0][0].pattr
@@ -248,6 +270,9 @@ class NonterminalActions:
         """
         if self.version >= (3, 0):
             return elem.pattr
+        if isinstance(elem.pattr, FoldedConst):
+            # a list item binds looser than any folded operator
+            return elem.pattr.text
         return better_repr(elem.pattr, self.version, self.FUTURE_UNICODE_LITERALS)
 
     def n_const_list(self, node: SyntaxTree):
@@ -760,7 +785,8 @@ class NonterminalActions:
                 # the element starts the genexpr's own first line
                 from uncompyle6.semantics.linelayout import _code_firstlineno
 
-                first = _code_firstlineno(node)
+                # its own code, loaded first (a lambda in the iterable is later)
+                first = _code_firstlineno(node, earliest=True)
                 if first is not None:
                     self.continue_to_line(first)
             self.comprehension_walk(node, iter_index=iter_index, code_index=code_index)
@@ -896,6 +922,14 @@ class NonterminalActions:
             no_parens = False
             for n in node:
                 if n == "expr" and n[0].kind.startswith("build_slice"):
+                    no_parens = True
+                    break
+                if (
+                    n == "expr"
+                    and n[0].kind == "LOAD_CONST"
+                    and n[0].pattr is Ellipsis
+                ):
+                    # "..." (2.x): only an item of a subscript itself
                     no_parens = True
                     break
                 pass

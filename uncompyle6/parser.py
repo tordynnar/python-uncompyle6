@@ -653,10 +653,9 @@ class PythonParser(GenericASTBuilder):
 def parse(p, tokens, customize, code):
     # Python 2's peephole optimizer leaves alone code whose line table has a
     # 255 byte (a jump of 255 or more lines): its patterns are missing there
-    tab = getattr(code, "co_lnotab", b"") or b""
-    if isinstance(tab, str):
-        tab = tab.encode("latin-1")
-    p.unoptimized = 255 in bytearray(tab)
+    from uncompyle6.util import is_unoptimized
+
+    p.unoptimized = p.version[:2] == (2, 7) and is_unoptimized(code)
     p.customize_grammar_rules(tokens, customize)
     ast = p.parse(tokens)
     #  p.cleanup()

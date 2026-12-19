@@ -17,6 +17,7 @@ Which operator produced the value does not matter to the bytecode (it is
 folded away); the operands' place in the table does.
 """
 
+import math
 import operator
 
 from uncompyle6.util import better_repr
@@ -24,6 +25,7 @@ from uncompyle6.util import better_repr
 LOAD_CONST = 100
 HAVE_ARGUMENT = 90
 CO_OPTIMIZED = 0x1
+BUILD_TUPLE = 102
 
 # Tried in this order; the first that reproduces the value is printed.
 BINARY = (
@@ -87,6 +89,10 @@ class _Unicode(str):
     def __mod__(self, args):
         return _Unicode(str.__mod__(self, args))
 
+    def __rmod__(self, fmt):
+        # str % unicode is unicode
+        return _Unicode(str.__mod__(fmt, self)) if isinstance(fmt, str) else NotImplemented
+
 
 def _as_value(c):
     try:
@@ -112,6 +118,9 @@ def _same(a, b) -> bool:
     # long (CCP compiles on Windows, where int is 32-bit).
     if isinstance(a, int) and isinstance(b, int):
         return int(a) == int(b)
+    if isinstance(a, float) and isinstance(b, float) and a == b == 0:
+        # the compiler keeps 0.0 and -0.0 apart
+        return math.copysign(1, a) == math.copysign(1, b)
     return type(a) is type(b) and (a == b or (a != a and b != b))
 
 
@@ -138,8 +147,15 @@ def _types_fit(sym, a, b, value) -> bool:
             isinstance(b, int) and type(a) is type(value)
         )
     if sym == "+":
+        if type(value) is _Unicode:
+            # str + unicode is unicode in Python 2
+            return isinstance(a, str) and isinstance(b, str) and _Unicode in (type(a), type(b))
         return type(a) is type(value) and type(b) is type(value)
     if sym == "%":
+        if type(value) is _Unicode and isinstance(a, str):
+            # a str format with a unicode argument gives unicode
+            items = b if isinstance(b, tuple) else (b,)
+            return type(a) is _Unicode or any(type(x) is _Unicode for x in items)
         return type(a) is type(value)
     return False
 
@@ -153,6 +169,11 @@ def _apply(fn, *args):
             ):
                 return None
             result = fn(*args)
+            if (
+                fn is operator.mod and type(result) is str and isinstance(args[1], tuple)
+                and any(type(x) is _Unicode for x in args[1])
+            ):
+                result = _Unicode(result)  # str % (unicode, ...) is unicode
             return result if len(result) <= 20 else None
         if fn in (operator.pow, operator.lshift) and abs(args[-1]) > 4096:
             return None
@@ -161,21 +182,196 @@ def _apply(fn, *args):
         return None
 
 
+# Python 2.7's compile.c opcode_stack_effect, by name (oparg-dependent ones
+# in _effect)
+_EFFECT_27 = {
+    "POP_TOP": -1, "ROT_TWO": 0, "ROT_THREE": 0, "DUP_TOP": 1, "ROT_FOUR": 0,
+    "UNARY_POSITIVE": 0, "UNARY_NEGATIVE": 0, "UNARY_NOT": 0, "UNARY_CONVERT": 0,
+    "UNARY_INVERT": 0, "SET_ADD": -1, "LIST_APPEND": -1, "MAP_ADD": -2,
+    "BINARY_POWER": -1, "BINARY_MULTIPLY": -1, "BINARY_DIVIDE": -1,
+    "BINARY_MODULO": -1, "BINARY_ADD": -1, "BINARY_SUBTRACT": -1,
+    "BINARY_SUBSCR": -1, "BINARY_FLOOR_DIVIDE": -1, "BINARY_TRUE_DIVIDE": -1,
+    "INPLACE_FLOOR_DIVIDE": -1, "INPLACE_TRUE_DIVIDE": -1,
+    "SLICE+0": 0, "SLICE+1": -1, "SLICE+2": -1, "SLICE+3": -2,
+    "STORE_SLICE+0": -2, "STORE_SLICE+1": -3, "STORE_SLICE+2": -3, "STORE_SLICE+3": -4,
+    "DELETE_SLICE+0": -1, "DELETE_SLICE+1": -2, "DELETE_SLICE+2": -2, "DELETE_SLICE+3": -3,
+    "INPLACE_ADD": -1, "INPLACE_SUBTRACT": -1, "INPLACE_MULTIPLY": -1,
+    "INPLACE_DIVIDE": -1, "INPLACE_MODULO": -1, "STORE_SUBSCR": -3, "STORE_MAP": -2,
+    "DELETE_SUBSCR": -2, "BINARY_LSHIFT": -1, "BINARY_RSHIFT": -1, "BINARY_AND": -1,
+    "BINARY_XOR": -1, "BINARY_OR": -1, "INPLACE_POWER": -1, "GET_ITER": 0,
+    "PRINT_EXPR": -1, "PRINT_ITEM": -1, "PRINT_NEWLINE": 0, "PRINT_ITEM_TO": -2,
+    "PRINT_NEWLINE_TO": -1, "INPLACE_LSHIFT": -1, "INPLACE_RSHIFT": -1,
+    "INPLACE_AND": -1, "INPLACE_XOR": -1, "INPLACE_OR": -1, "BREAK_LOOP": 0,
+    "SETUP_WITH": 4, "WITH_CLEANUP": -1, "LOAD_LOCALS": 1, "RETURN_VALUE": -1,
+    "IMPORT_STAR": -1, "EXEC_STMT": -3, "YIELD_VALUE": 0, "POP_BLOCK": 0,
+    "END_FINALLY": -3, "BUILD_CLASS": -2, "STORE_NAME": -1, "DELETE_NAME": 0,
+    "FOR_ITER": 1, "STORE_ATTR": -2, "DELETE_ATTR": -1, "STORE_GLOBAL": -1,
+    "DELETE_GLOBAL": 0, "LOAD_CONST": 1, "LOAD_NAME": 1, "BUILD_MAP": 1,
+    "LOAD_ATTR": 0, "COMPARE_OP": -1, "IMPORT_NAME": -1, "IMPORT_FROM": 1,
+    "JUMP_FORWARD": 0, "JUMP_IF_TRUE_OR_POP": 0, "JUMP_IF_FALSE_OR_POP": 0,
+    "JUMP_ABSOLUTE": 0, "POP_JUMP_IF_FALSE": -1, "POP_JUMP_IF_TRUE": -1,
+    "LOAD_GLOBAL": 1, "CONTINUE_LOOP": 0, "SETUP_LOOP": 0, "SETUP_EXCEPT": 0,
+    "SETUP_FINALLY": 0, "LOAD_FAST": 1, "STORE_FAST": -1, "DELETE_FAST": 0,
+    "LOAD_CLOSURE": 1, "LOAD_DEREF": 1, "STORE_DEREF": -1, "NOP": 0,
+}
+
+
+def _effect(name, arg):
+    if arg is None:
+        return _EFFECT_27[name]
+    nargs = arg % 256 + 2 * (arg // 256)
+    if name == "UNPACK_SEQUENCE":
+        return arg - 1
+    if name == "DUP_TOPX":
+        return arg
+    if name in ("BUILD_TUPLE", "BUILD_LIST", "BUILD_SET"):
+        return 1 - arg
+    if name == "RAISE_VARARGS":
+        return -arg
+    if name == "CALL_FUNCTION":
+        return -nargs
+    if name in ("CALL_FUNCTION_VAR", "CALL_FUNCTION_KW"):
+        return -nargs - 1
+    if name == "CALL_FUNCTION_VAR_KW":
+        return -nargs - 2
+    if name == "MAKE_FUNCTION":
+        return -arg
+    if name == "BUILD_SLICE":
+        return -2 if arg == 3 else -1
+    if name == "MAKE_CLOSURE":
+        return -arg - 1
+    return _EFFECT_27[name]
+
+
+def stack_depth(code, sites=None):
+    """The stack size 2.7's compiler would give code as it is now, with each
+    folded tuple constant counted as the items it was built from, as before
+    the optimizer folded it (compile.c's stackdepth). Less than co_stacksize:
+    the optimizer folded operations too. None if it cannot tell.
+    sites: filled with, per constant, the most on the stack where it is loaded."""
+    from xdis.opcodes import opcode_27 as op
+
+    raw = bytes(code.co_code)
+    names = op.opname
+    jrel, jabs = set(op.hasjrel), set(op.hasjabs)
+    consts = code.co_consts
+    ins, i, ext = [], 0, 0
+    while i < len(raw):
+        o = raw[i]
+        if o >= HAVE_ARGUMENT:
+            arg = raw[i + 1] | (raw[i + 2] << 8) | ext
+            ext = 0
+            if names[o] == "EXTENDED_ARG":
+                ext = arg << 16
+                i += 3
+                continue
+            ins.append((i, names[o], arg, i + 3 + arg if o in jrel else arg if o in jabs else None))
+            i += 3
+        else:
+            ins.append((i, names[o], None, None))
+            i += 1
+    at = {off: n for n, (off, _, _, _) in enumerate(ins)}
+
+    def built(c):
+        # the most a constant needed while built from its items
+        if isinstance(c, tuple) and c:
+            return max(n + built(x) for n, x in enumerate(c))
+        return 1
+
+    peaks = []
+    for n, (off, name, arg, _) in enumerate(ins):
+        if name == "LOAD_CONST":
+            c = consts[arg]
+            # (a from-import's names: the compiler's own tuple)
+            imported = n + 1 < len(ins) and ins[n + 1][1] == "IMPORT_NAME"
+            peaks.append(built(c) if isinstance(c, tuple) and not imported else 1)
+        else:
+            peaks.append(None)
+    starts = {0} | {t for (_, _, _, t) in ins if t is not None}
+    startdepth = {}
+    seen = set()
+    best = [0]
+    import sys
+
+    def walk(n, depth):
+        # one block: from n to the next block start
+        off = ins[n][0]
+        if off in seen or startdepth.get(off, -1) >= depth:
+            return
+        seen.add(off)
+        startdepth[off] = depth
+        m = n
+        try:
+            while m < len(ins):
+                off2, name, arg, target = ins[m]
+                if m > n and off2 in starts:
+                    walk(m, depth)
+                    return
+                if peaks[m] is not None:
+                    best[0] = max(best[0], depth + peaks[m])
+                    if sites is not None:
+                        sites[arg] = max(sites.get(arg, 0), depth)
+                depth += _effect(name, arg)
+                best[0] = max(best[0], depth)
+                if target is not None and target in at:
+                    target_depth = depth
+                    if name == "FOR_ITER":
+                        target_depth = depth - 2
+                    elif name in ("SETUP_FINALLY", "SETUP_EXCEPT"):
+                        target_depth = depth + 3
+                        best[0] = max(best[0], target_depth)
+                    elif name in ("JUMP_IF_TRUE_OR_POP", "JUMP_IF_FALSE_OR_POP"):
+                        depth -= 1
+                    walk(at[target], target_depth)
+                    if name in ("JUMP_ABSOLUTE", "JUMP_FORWARD"):
+                        return
+                m += 1
+        finally:
+            seen.discard(off)
+
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, 20000))
+    try:
+        walk(0, 0)
+    except (KeyError, IndexError, RecursionError):
+        return None
+    finally:
+        sys.setrecursionlimit(limit)
+    return best[0]
+
+
 def folded_constants(code, version) -> dict:
     """{index in co_consts: source text} for the constants the optimizer folded."""
     shown = code.co_consts  # for the text
     consts = tuple(_as_value(c) for c in code.co_consts)
     raw = bytearray(code.co_code)
     first_use, i = {}, 0
+    # A tuple of constants the optimizer did not fold has a fold among its
+    # items past the first (after one, it counts constants afresh)
+    in_unfolded_tuple = set()
+    run = []
     while i < len(raw):
         op = raw[i]
         if op >= HAVE_ARGUMENT:
+            arg = raw[i + 1] | (raw[i + 2] << 8)
             if op == LOAD_CONST:
-                first_use.setdefault(raw[i + 1] | (raw[i + 2] << 8), i)
+                first_use.setdefault(arg, i)
+                run.append(arg)
+            else:
+                if op == BUILD_TUPLE and 2 <= arg <= len(run):
+                    in_unfolded_tuple.update(run[len(run) - arg + 1:])
+                run = []
             i += 3
         else:
+            run = []
             i += 1
-    reserved = {0} if code.co_flags & CO_OPTIMIZED else set()
+    # a function's docstring slot (a lambda's None); comprehensions have none
+    reserved = (
+        {0}
+        if code.co_flags & CO_OPTIMIZED
+        and code.co_name not in ("<genexpr>", "<setcomp>", "<dictcomp>")
+        else set()
+    )
     # The items of a folded tuple stay in the table unused, accounted for by
     # the tuple: not leftovers of an operation.
     tuple_items = set()
@@ -187,11 +383,19 @@ def folded_constants(code, version) -> dict:
             pass
     for j, c in enumerate(consts):
         if isinstance(c, tuple):
-            for item in c:
+            for pos, item in enumerate(c):
                 try:
                     i = index_of.get((type(item), item))
                 except TypeError:
                     i = None
+                if (
+                    pos == 0 and i is not None and i < j - 1
+                    and j - 1 not in first_use
+                    and type(consts[j - 1]) is type(item) and _same(consts[j - 1], item)
+                ):
+                    # a fold's result, appended right before the tuple it
+                    # went into (only the first item can be one)
+                    i = j - 1
                 if i is not None and i < j:
                     tuple_items.add(i)
                 if isinstance(item, tuple):
@@ -215,6 +419,24 @@ def folded_constants(code, version) -> dict:
     op_rank = {sym: r for r, (sym, _) in enumerate(UNARY + BINARY)}
     memo = {}
 
+    # The stack the code needs is reckoned before the optimizer runs: a
+    # fold of two constants needed one more than its result does. Where the
+    # code needs less than co_stacksize, a constant loaded with the stack
+    # one short of it was folded.
+    deep = set()
+    sites = {}
+    depth = stack_depth(code, sites)
+    if depth is not None and depth < code.co_stacksize:
+        deep = {
+            j for j, d in sites.items()
+            if d + 2 == code.co_stacksize and isinstance(consts[j], NUMBER)
+        }
+
+    # ...and a float nobody writes (0.16599999999999993): arithmetic's
+    for j, c in enumerate(consts):
+        if type(c) is float and len(repr(c).lstrip("-").replace(".", "").lstrip("0").split("e")[0]) >= 16:
+            deep.add(j)
+
     def late_before(k):
         """The constants before k in the table first used after k is (or
         never): compiling adds constants in source order, so those that
@@ -228,6 +450,36 @@ def folded_constants(code, version) -> dict:
             and (first_use.get(j, len(raw)) > at)
         ]
 
+    # Constants the code loads that surely entered the table where first
+    # loaded: those not numbers, and the numbers loaded before every string
+    # after them in the table (a number a fold brought in early is loaded
+    # after a later string, as a rule)
+    later_string = [len(raw) + 1] * (len(consts) + 1)
+    for i in range(len(consts) - 1, -1, -1):
+        later_string[i] = later_string[i + 1]
+        if i in first_use and not isinstance(consts[i], NUMBER + (tuple,)):
+            later_string[i] = min(later_string[i], first_use[i])
+    anchor_order = [
+        i for i in sorted(first_use)
+        if i not in reserved and (
+            not isinstance(consts[i], NUMBER + (tuple,))
+            or first_use[i] < later_string[i + 1]
+        )
+    ]
+
+    def misplaced(tree, k):
+        """1 when a leaf of the tree comes in the table after a constant the
+        code first loads only after the fold at k: the leaf entered the table
+        no earlier than that one, too late for the fold. (Strings and the
+        like only: a number may have entered early, with a fold.)"""
+        if k is None or k not in first_use:
+            return 0
+        at = first_use[k]
+        for j in set(leaves(tree)):
+            if any(first_use[i] > at for i in anchor_order if i < j):
+                return 1
+        return 0
+
     def late_prefix(tree, k):
         """0 when the tree's leaves that entered the table with the fold at
         k are the first of late_before(k), as compiling them there makes."""
@@ -239,10 +491,18 @@ def folded_constants(code, version) -> dict:
         mine = set(leaves(tree)) & set(late)
         return 0 if mine == set(late[:len(mine)]) else 1
 
+    # The optimizer appends its folds once the code is compiled: no fold
+    # comes before a constant only the compiler adds (a code object)
+    literal_end = max(
+        [i for i, c in enumerate(code.co_consts) if hasattr(c, "co_code")] or [-1]
+    )
+
     def candidates(k):
         """Expression trees that fold to consts[k]: (sym, operand trees...),
         an operand being ("leaf", j) or, for an unused constant (an
         intermediate of a chained fold), its own trees."""
+        if k < literal_end:
+            return []
         if k in memo:
             return memo[k]
         memo[k] = []  # no cycles
@@ -252,7 +512,7 @@ def folded_constants(code, version) -> dict:
             # (an empty tuple: the optimizer appends one per "()")
             pool = [j for j in unused if j < k]
             if not isinstance(value, tuple) and len(foldable) <= 400 and (
-                late_before(k) or k in unused_set
+                late_before(k) or k in unused_set or k in in_unfolded_tuple or k in deep
                 # a duplicate: the compiler shares equal constants, so only
                 # folding appends a second
                 or any(type(consts[j]) is type(value) and _same(consts[j], value) for j in range(k))
@@ -273,7 +533,10 @@ def folded_constants(code, version) -> dict:
             for sym, fn in BINARY:
                 pairs = {(a, b) for a in pool for b in numbers} | {(a, b) for a in numbers for b in pool}
                 start = len(out)
-                for a, b in sorted(pairs):
+                # a chained fold's step right before it first (the cap below)
+                step = k - 1 if k - 1 in unused_set else None
+                # (the step on the left, as the chain evaluates it)
+                for a, b in sorted(pairs, key=lambda ab: (ab[0] != step, step not in ab, ab)):
                     if len(out) - start > 64:
                         break  # (each operator gets its share)
                     if not _types_fit(sym, consts[a], consts[b], value):
@@ -303,7 +566,9 @@ def folded_constants(code, version) -> dict:
     def operand_trees(j):
         trees = [("leaf", j)]
         if j in unused_set:
-            found = candidates(j)
+            # an intermediate expands its own steps (the unused folds right
+            # before it): those trees first
+            found = sorted(candidates(j), key=lambda t: score(t, j))
             trees.extend(("fold", j, t) for t in found[:16])
             # and those using a constant that came into the table early
             # (with a fold, before the next constant, first used before it)
@@ -311,6 +576,16 @@ def folded_constants(code, version) -> dict:
                 ("fold", j, t) for t in found[16:64]
                 if any(x in entered_early for x in leaves(t))
             )
+            # and, as leftovers are consumed in order, any may come next:
+            # the best two using each
+            have = set(trees)
+            per = {}
+            for t in found[16:]:
+                for x in set(leaves(t)) & unused_set:
+                    if per.get(x, 0) < 2 and ("fold", j, t) not in have:
+                        per[x] = per.get(x, 0) + 1
+                        trees.append(("fold", j, t))
+                        have.add(("fold", j, t))
         return trees
 
     def expanded(tree):
@@ -388,7 +663,7 @@ def folded_constants(code, version) -> dict:
         covered = len(set(seen) & unused_set)
         rank = ops(tree)
         mismatch = len(expanded(tree) ^ required(k)) if k is not None and intermediates else 0
-        return (mismatch + late_prefix(tree, k), leaf_folds(tree), inversions, -covered, len(rank), rank)
+        return (misplaced(tree, k), mismatch + late_prefix(tree, k), leaf_folds(tree), inversions, -covered, len(rank), rank)
 
     best = {}
 
@@ -441,7 +716,10 @@ def folded_constants(code, version) -> dict:
     # is the literal item, compiled before the run.
     items = sorted(j for j in tail if item_fold(j))
     for j in items:
-        if not any(isinstance(consts[i], tuple) for i in range(k + 1, j)):
+        duplicate = any(
+            type(consts[i]) is type(consts[j]) and _same(consts[i], consts[j]) for i in range(j)
+        )
+        if not duplicate and not any(isinstance(consts[i], tuple) for i in range(k + 1, j)):
             for i in [i for i in tail if i <= j]:
                 del tail[i]
             k = j
@@ -501,13 +779,24 @@ def folded_constants(code, version) -> dict:
     appended_none = {
         i for i in plain if consts[i] is None and "None" in getattr(code, "co_names", ())
     }
+    # (a leftover that surely came with a fold is out of compile order)
     anchors = [i for i in plain if i not in strong and i not in appended_none]
 
     def window(j):
         """Where the fold that brought leftover j was compiled: after the
         constants before j in the table were first used, before those after."""
-        lo = max([first_use[i] for i in anchors if i < j] or [-1])
-        hi = min([first_use[i] for i in anchors if i > j] or [len(raw)])
+        # (the leftovers next to j in the table came with the same folds:
+        # where they are first used says nothing of it)
+        def kin(i):
+            return i in sure and isinstance(consts[i], NUMBER) == isinstance(consts[j], NUMBER)
+
+        a, b = j, j
+        while kin(a - 1):
+            a -= 1
+        while kin(b + 1):
+            b += 1
+        lo = max([first_use[i] for i in anchors if i < a] or [-1])
+        hi = min([first_use[i] for i in anchors if i > b] or [len(raw)])
         return lo, hi
     def choose(start):
         """The folds' trees when the appended run starts at start: unused
@@ -525,10 +814,20 @@ def folded_constants(code, version) -> dict:
             while u in inter:
                 steps.add(u)
                 u -= 1
-            options = [
+            fit = [
                 t for t in sorted(candidates(j), key=lambda t: score(t, j, False))
                 if expanded(t) <= steps and not set(leaves(t)) & banned
-            ][:48]
+            ]
+            options = fit[:48]
+            # leftovers are consumed in order, so any may come next: the
+            # best two using each
+            per = {}
+            for t in fit[48:]:
+                for x in set(leaves(t)) & unused_set:
+                    if per.get(x, 0) < 2:
+                        per[x] = per.get(x, 0) + 1
+                        options.append(t)
+                        break
             if not options:
                 options = sorted(candidates(j), key=lambda t: score(t, j, False))[:1]
             nxt = {}
@@ -630,10 +929,15 @@ def annotate_folded(tokens, code, version) -> None:
     """Swap the value of each LOAD_CONST of a folded constant for its expression."""
     if version >= (3, 0) or not hasattr(code, "co_code"):
         return
+    from uncompyle6.util import is_unoptimized
+
+    if is_unoptimized(code):
+        return  # the optimizer left it alone: nothing is folded
     folded = folded_constants(code, version)
     if not folded:
         return
     for t in tokens:
-        if t.kind == "LOAD_CONST" and t.attr in folded:
+        # (ADD_VALUE: an item of a constant list the scanner collected)
+        if t.kind in ("LOAD_CONST", "ADD_VALUE") and t.attr in folded:
             pieces, prec = folded[t.attr]
             t.pattr = FoldedConst("".join(x for _, x in pieces), pieces, prec)

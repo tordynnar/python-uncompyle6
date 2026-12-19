@@ -1362,16 +1362,38 @@ class SourceWalker(
                     # text.
                     if (
                         load_const.kind == "LOAD_CONST"
-                        and load_const.linestart is None
+                        # (offset 0 starts the first line, empty module or not)
+                        and (
+                            load_const.linestart is None
+                            or load_const.offset == 0
+                            # a module ending in a statement that compiles
+                            # to nothing (a pass marks its line; a global
+                            # statement, if any, does that itself)
+                            or (
+                                getattr(code, "co_name", "") == "<module>"
+                                and not any(t.kind.endswith("_GLOBAL") for t in tokens)
+                            )
+                        )
                         # Python 2 tokens hold the co_consts index in attr
                         and (load_const.attr is None or load_const.pattr is None)
                     ):
                         # Delete LOAD_CONST (None) RETURN_VALUE
+                        empty_line = load_const.linestart
                         del tokens[-2:]
                     else:
                         tokens.append(Token("RETURN_LAST"))
+            if len(tokens) and locals().get("empty_line") and load_const.offset != 0:
+                self._trailing_pass_line = empty_line
             if len(tokens) == 0:
-                return PASS
+                # an empty module: its one line entry (where a stripped
+                # docstring was) is the line of its pass
+                from copy import deepcopy
+
+                empty = deepcopy(PASS)
+                line = locals().get("empty_line")
+                if line and line != getattr(code, "co_firstlineno", 1):
+                    empty[0][0][0]._ll_line = line
+                return empty
 
         # Build a parse tree from a tokenized and massaged disassembly.
         try:
@@ -1409,6 +1431,13 @@ class SourceWalker(
             from uncompyle6.semantics.final_else import chain_elifs
 
             chain_elifs(self, transform_tree)
+            line = self.__dict__.pop("_trailing_pass_line", None)
+            if line and transform_tree == "stmts":
+                from copy import deepcopy
+
+                tail = deepcopy(PASS)[0]  # sstmt > stmt > pass
+                tail[0][0]._ll_line = line
+                transform_tree.append(tail)
         return transform_tree
 
     def _get_mapping(self, node):

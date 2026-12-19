@@ -74,8 +74,10 @@ def set_points(code):
             b, d = pairs[i]
             addr += b
             line += d
-        if addr == 0 and first:
-            points[0] = [line]      # the first line is not co_firstlineno
+        if addr == 0 and first and getattr(code, "co_name", "") != "<module>":
+            # the first line is not co_firstlineno (a def's or decorator's
+            # line); a module's is its first statement's
+            points[0] = [line]
         else:
             points.setdefault(addr, []).append(line)
         i += 1
@@ -134,16 +136,19 @@ def _max_line(node, skip) -> int:
     return best
 
 
-def _code_firstlineno(node):
+def _code_firstlineno(node, earliest=False):
     """co_firstlineno of the last code object loaded in node: a def's or
-    class's own body (decorator arguments and defaults come before it)."""
+    class's own body (decorator arguments and defaults come before it);
+    with earliest, of the first (a comprehension's own)."""
     found = None
     stack = [node]
     while stack:
         n = stack.pop()
         if isinstance(n, Token):
             first = getattr(n.attr, "co_firstlineno", None)
-            if first is not None and (found is None or n.offset > found[0]):
+            if first is not None and (
+                found is None or (n.offset < found[0] if earliest else n.offset > found[0])
+            ):
                 if isinstance(n.offset, int):
                     found = (n.offset, first)
         elif n is not None and hasattr(n, "__iter__"):
@@ -232,7 +237,9 @@ def restore_trailing_pass(ast) -> None:
             if (
                 i
                 and isinstance(jump, Token)
-                and jump.kind in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK", "POP_BLOCK")
+                # (CONTINUE: a branch's jump out threaded to its loop's top;
+                # a continue statement is a stmt, not a bare token)
+                and jump.kind in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK", "POP_BLOCK", "CONTINUE")
                 and getattr(jump, "_lineset", None) is not None
             ):
                 prev = node[i - 1]
@@ -537,6 +544,8 @@ def _jumps(node) -> bool:
         return node.kind.startswith(("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK"))
     if node.kind.startswith(("for", "while", "if", "elif", "try", "with", "except")):
         return False  # its own jumps, not this block's
+    if "expr" in node.kind or node.kind.startswith(("list_", "lc_", "comp_", "set_comp", "dict_comp")):
+        return False  # an expression's (a list comprehension's loop)
     return any(_jumps(c) for c in node)
 
 
@@ -553,7 +562,7 @@ def flatten_returning_else(walker, ast, code) -> None:
     if not walker.line_mode:
         return
     from uncompyle6.semantics.final_else import (
-        TEMPLATES, fix_final_else, last_else_split,
+        TEMPLATES, fix_final_else, is_compound, last_else_split,
     )
     raw = bytearray(code.co_code)
     from uncompyle6.semantics.pysource import SyntaxTree
@@ -679,9 +688,12 @@ def flatten_returning_else(walker, ast, code) -> None:
     def else_fits(if_node, rest):
         """Whether a line is free for "else:" between the if's block and
         rest (unknown lines: assume so)."""
-        then_end = _max_line(if_node[1], None)
+        then_end = _max_line(if_node[1] if if_node.kind.startswith("if") else if_node, None)
         start = node_line(rest[0]) if rest else None
-        return not then_end or start is None or start > then_end + 1
+        if not then_end or start is None or start > then_end + 1:
+            return True
+        # "else: <statement>" on one line
+        return start > then_end and len(rest) == 1 and not is_compound(rest[0])
 
     fix_final_else(walker, ast, code, allow_compound=True, fits=else_fits)
     from uncompyle6.semantics.final_else import chain_elifs
@@ -753,6 +765,17 @@ class LineLayout:
         self.indent_more()
         self.preorder(node[-1])
         self.indent_less()
+        self.prune()
+
+    def n_dead_return(self, node):
+        """A "return" the optimizer removed after another (its line remains)."""
+        self.template_engine(("%|return\n",), node)
+        self.prune()
+
+    def n_if0_ref(self, node):
+        """"if 0: x": a reference to a free variable the compiler dropped as
+        dead code (it still makes the variable free)."""
+        self.template_engine(("%|if 0: " + ", ".join(node._names) + "\n",), node)
         self.prune()
 
     def n_if0_yield(self, node):
@@ -1014,6 +1037,10 @@ class LineLayout:
         while not isinstance(spine, Token) and hasattr(spine, "kind") and len(spine):
             if spine.kind == "bin_op" and self._late_operator(spine) is not None:
                 return  # the line is a later operator's (n_bin_op)
+            if spine.kind.startswith("if_exp") and spine.kind != "if_exp_lines":
+                # evaluated first, the test's line is not the body's, which
+                # comes first: the parts place themselves
+                return
             spine = spine[0]
         n = line - self.written_line()
         if n > 0 and os.environ.get("LL_DEBUG"):

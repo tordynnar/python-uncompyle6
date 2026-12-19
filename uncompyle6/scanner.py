@@ -229,10 +229,9 @@ class Scanner(ABC):
         self.lines = self.build_lines_data(co)
         # Python 2's peephole optimizer skips code whose line table has a 255
         # byte: none of its rewrites are there
-        tab = getattr(co, "co_lnotab", b"") or b""
-        if isinstance(tab, str):
-            tab = tab.encode("latin-1")
-        self.unoptimized = 255 in bytearray(tab)
+        from uncompyle6.util import is_unoptimized
+
+        self.unoptimized = self.version[:2] == (2, 7) and is_unoptimized(co)
         self.offset2inst_index = {}
         for i, inst in enumerate(self.insts):
             self.offset2inst_index[inst.offset] = i

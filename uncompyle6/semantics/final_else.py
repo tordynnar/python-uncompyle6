@@ -62,12 +62,14 @@ def chain_elifs(deparser, ast) -> None:
     from uncompyle6.semantics.linelayout import _max_line, node_line
 
     def inner_if(else_body):
-        items = list(else_body) if else_body.kind == "stmts" else [else_body]
+        items = _flat_stmts(else_body) if _is_stmt_list(else_body) else [else_body]
         if not items:
             return None
         first = unwrap(items[0])
         if len(items) == 1 and first.kind in AS_ELIF:
             return first, None
+        if len(items) == 1 and first.kind == "iflaststmt" and len(first) >= 2:
+            return first, []
         if first.kind != "ifstmt" or len(first) < 2:
             return None
         body = first[1]
@@ -91,8 +93,11 @@ def chain_elifs(deparser, ast) -> None:
                 and else_body[0].kind in ("suite_stmts", "c_stmts", "stmts", "_stmts", "l_stmts"):
             else_body = else_body[0]
         if else_body.kind in ("else_suite", "else_suitec", "else_suitel"):
-            return
-        else_body = SyntaxTree("stmts", list(else_body))
+            if not all(isinstance(c, SyntaxTree) for c in else_body):
+                return
+            else_body = SyntaxTree("stmts", _flat_stmts(else_body))
+        else:
+            else_body = SyntaxTree("stmts", list(else_body))
         found = inner_if(else_body)
         if found is None:
             return
@@ -242,6 +247,8 @@ def last_else_split(body, allow_compound=False, fits=None):
             # "try: ... except ...: <returns>" then the rest: the rest goes
             # under the try's else
             rest = body[k + 1:]
+            if fits is not None and not fits(node, rest):
+                continue  # no line for its "else:"
             if allow_compound or not any(is_compound(s) for s in rest):
                 else_body = SyntaxTree("stmts", rest)
                 return k, SyntaxTree("tryelsestmt", list(node[:4]) + [else_body])

@@ -83,3 +83,33 @@ def better_repr(v, version, unicode_literals: bool = False):
     # TODO: elif deal with sets and dicts
     else:
         return repr(v)
+
+
+def is_unoptimized(co) -> bool:
+    """Whether Python 2.7's peephole optimizer left co alone: its line table
+    has a 255 byte, or the name None is still loaded as a name (the optimizer
+    always makes that LOAD_CONST None)."""
+    tab = getattr(co, "co_lnotab", b"") or b""
+    if isinstance(tab, str):
+        tab = tab.encode("latin-1")
+    if 255 in bytearray(tab):
+        return True
+    names = getattr(co, "co_names", ())
+    if "None" not in names:
+        return False
+    k = names.index("None")
+    code = co.co_code
+    if isinstance(code, str):
+        code = code.encode("latin-1")
+    code = bytearray(code)
+    i, n = 0, len(code)
+    while i < n:
+        op = code[i]
+        if op >= 90:
+            # LOAD_NAME 101, LOAD_GLOBAL 116 (2.7)
+            if op in (101, 116) and i + 2 < n and code[i + 1] | code[i + 2] << 8 == k:
+                return True
+            i += 3
+        else:
+            i += 1
+    return False
