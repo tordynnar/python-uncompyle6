@@ -151,6 +151,47 @@ def _code_firstlineno(node):
     return found[1] if found else None
 
 
+def _min_code_line(node):
+    """The smallest co_firstlineno of the code objects node loads."""
+    found = None
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, Token):
+            first = getattr(n.attr, "co_firstlineno", None)
+            if first is not None and (found is None or first < found):
+                found = first
+        elif n is not None and hasattr(n, "__iter__"):
+            stack.extend(n)
+    return found
+
+
+def place_module_global(text, names):
+    """text with "global <names>" on a blank line between two module-level
+    statements, or None if there is none. A global statement compiles to
+    nothing, but it sets the line: on a line of its own before another
+    statement it changes no line entry (last, it would give the module's
+    closing return one)."""
+    lines = text.split("\n")
+    start = 0
+    for i, line in enumerate(lines):
+        if line.startswith("from __future__ import"):
+            start = i + 1
+    in_string = False
+    for i, line in enumerate(lines):
+        if line.count('"""') % 2 or line.count("'''") % 2:
+            in_string = not in_string
+        if i < start or in_string or line.strip():
+            continue
+        prev = next((lines[k] for k in range(i - 1, -1, -1) if lines[k].strip()), "")
+        nxt = next((lines[k] for k in range(i + 1, len(lines)) if lines[k].strip()), None)
+        if nxt is None or nxt[0] in " \t)]}#" or prev.rstrip().endswith(("\\", ",", "(", "[", "{")):
+            continue
+        lines[i] = "global %s" % ", ".join(names)
+        return "\n".join(lines)
+    return None
+
+
 def node_line(node):
     """The line node's first instruction starts, if that is a set point."""
     try:
@@ -176,19 +217,23 @@ def _ends_in_lineless_pass(node) -> bool:
 def restore_trailing_pass(ast) -> None:
     """A pass ending a block compiles to nothing, but its line entry lands on
     the next instruction: the jump closing the block (an except clause's jump
-    out, a loop's jump back). A line entry on such a jump, right after a
-    statement list, is that pass: put it back."""
+    out, a loop's jump back) or the POP_BLOCK ending a try body. A line entry
+    on such an instruction, right after a statement list, is that pass (or a
+    block CCP's build compiled away, such as "if __debug__:"): put it back."""
     from uncompyle6.semantics.pysource import SyntaxTree
 
     def visit(node):
         if isinstance(node, Token):
             return
         for i, child in enumerate(node):
+            jump = child
+            while not isinstance(jump, Token) and len(jump) == 1:
+                jump = jump[0]  # jmp_abs and the like
             if (
                 i
-                and isinstance(child, Token)
-                and child.kind in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK")
-                and getattr(child, "_lineset", None) is not None
+                and isinstance(jump, Token)
+                and jump.kind in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK", "POP_BLOCK")
+                and getattr(jump, "_lineset", None) is not None
             ):
                 prev = node[i - 1]
                 if (
@@ -197,8 +242,109 @@ def restore_trailing_pass(ast) -> None:
                     and not _ends_in_lineless_pass(prev)
                 ):
                     p = SyntaxTree("pass", [])
-                    p._ll_line = child._lineset
-                    prev.append(SyntaxTree("stmt", [p]))
+                    p._ll_line = jump._lineset
+                    if not _pass_as_try_else(prev, p):
+                        prev.append(SyntaxTree("stmt", [p]))
+            visit(child)
+
+    visit(ast)
+
+
+def _pass_as_try_else(block, p) -> bool:
+    """When block ends in a try/except, make p its else block ("try: ...
+    except: ... else: pass" compiles as the try followed by pass does, and
+    keeps a try/except/finally whole): whether it did."""
+    from uncompyle6.semantics.pysource import SyntaxTree
+
+    parent, node = None, block
+    while not isinstance(node, Token) and len(node) and (
+        _is_list(node) or node.kind in ("sstmt", "stmt")
+    ):
+        parent, node = node, node[-1]
+    if parent is None or isinstance(node, Token) or node.kind != "try_except" or len(node) < 4:
+        return False
+    parent[-1] = SyntaxTree(
+        "tryelsestmt", list(node[:4]) + [SyntaxTree("stmts", [SyntaxTree("stmt", [p])])]
+    )
+    return True
+
+
+def _del_stmt(node):
+    """node's delete statement (through wrappers), or None."""
+    while not isinstance(node, Token) and node.kind in ("sstmt", "stmt") and len(node) == 1:
+        node = node[0]
+    kind = node.kind
+    if kind in ("delete", "del_deref_stmt", "del_multi") or kind.startswith("DELETE_"):
+        return node
+    return None
+
+
+def _single_stmt(node):
+    """The one statement of a statement list (through wrappers), or None."""
+    while not isinstance(node, Token):
+        if node.kind in ("sstmt", "stmt") or _is_list(node):
+            items = [c for c in node if not isinstance(c, Token)]
+            if len(items) != 1:
+                return None
+            node = items[0]
+        else:
+            return node
+    return None
+
+
+def join_with_items(ast) -> None:
+    """"with a as x, b as y:" compiles to nested withs, the inner one on the
+    outer's line: render such a pair as one statement."""
+    from uncompyle6.semantics.pysource import SyntaxTree
+
+    def visit(node):
+        if isinstance(node, Token):
+            return
+        for child in node:
+            visit(child)
+        for i, child in enumerate(node):
+            if isinstance(child, Token):
+                continue
+            items = None
+            if child.kind in ("with", "with_as") and len(child) > 3:
+                inner = _single_stmt(child[3])
+                if inner is not None and inner.kind in ("with", "with_as", "with_multi") \
+                        and node_line(inner) in (None, node_line(child)):
+                    head = SyntaxTree(child.kind, list(child[:3]))
+                    if inner.kind == "with_multi":
+                        items = [head] + list(inner[:-1]) + [inner[-1]]
+                    else:
+                        items = [head, SyntaxTree(inner.kind, list(inner[:3])), inner[3]]
+            if items is not None:
+                node[i] = SyntaxTree("with_multi", items)
+
+    visit(ast)
+
+
+def join_del_targets(ast) -> None:
+    """"del a, b" compiles to one delete per target, and only the first starts
+    the statement's line: a delete with no line entry continues the one
+    before it."""
+    from uncompyle6.semantics.pysource import SyntaxTree
+
+    def visit(node):
+        if isinstance(node, Token) or node.kind == "del_multi":
+            return
+        i = 1
+        while i < len(node):
+            prev, cur = _del_stmt(node[i - 1]) if not isinstance(node[i - 1], Token) or node[i - 1].kind.startswith("DELETE_") else None, None
+            if not isinstance(node[i], Token) or node[i].kind.startswith("DELETE_"):
+                cur = _del_stmt(node[i])
+            if prev is not None and cur is not None and node_line(cur) is None:
+                if prev.kind == "del_multi":
+                    prev.append(cur)
+                else:
+                    multi = SyntaxTree("del_multi", [prev, cur])
+                    node[i - 1] = multi
+                del node[i]
+                continue
+            i += 1
+        for child in node:
             visit(child)
 
     visit(ast)
@@ -207,7 +353,7 @@ def restore_trailing_pass(ast) -> None:
 def drop_implicit_return(walker, ast) -> None:
     """A function body's closing "return None" that has no line entry is the
     compiler's own: written out, it would get one. Drop it."""
-    if not walker.line_mode or not len(ast):
+    if not walker.line_mode or isinstance(ast, Token) or not len(ast):
         return
     last = ast[-1]
     # sstmt ::= return RETURN_LAST, as well as plain wrappers
@@ -218,10 +364,18 @@ def drop_implicit_return(walker, ast) -> None:
     if isinstance(last, Token):
         return
     kind = last.kind
-    if kind == "ifelsestmtr_noelse" or kind.startswith(("ifelse", "ifelif", "elifelse", "ifstmt_else")):
-        # the end of a final if/else's else block is the body's end too
-        # (for ifelsestmtr_noelse: the rest of the body, see final_else)
-        drop_implicit_return(walker, last[-1])
+    if kind == "ifelsestmtr_noelse" or kind.startswith(
+        ("ifelse", "ifelif", "elifelse", "ifstmt_else", "forelse", "whileelse", "while1else")
+    ):
+        # the end of a final if/else's (or loop's) else block is the body's
+        # end too (for ifelsestmtr_noelse: the rest of the body, see
+        # final_else)
+        blocks = [
+            c for c in last
+            if not isinstance(c, Token) and not c.kind.startswith(("_come_from", "come_from"))
+        ]
+        if blocks:
+            drop_implicit_return(walker, blocks[-1])
     elif kind == "return" and walker.is_return_none(last) and node_line(last) is None:
         del ast[-1]
     elif kind in LineLayout.BLOCK_PARTS or kind.endswith(("stmts", "stmts_opt", "suite")):
@@ -234,8 +388,10 @@ def drop_implicit_return(walker, ast) -> None:
 # apart: in the conditional expression neither return starts a statement.
 MERGED_RETURN = "return_if_exp_lines"
 MERGED_RETURN_TEMPLATE = ("%|return %p if %p else %p\n", (1, 27), (0, 27), (2, 28))
+MERGED_VALUE = "if_exp_lines"
+MERGED_VALUE_TEMPLATE = ("%p if %p else %p", (1, 27), (0, 27), (2, 28))
 
-_GROUPS = ("sstmt", "stmt", "return_if_stmts", "returns", "return_stmts",
+_GROUPS = ("sstmt", "stmt", "return_if_stmts", "returns", "return_stmts", "return_stmt",
            "_stmts", "stmts", "c_stmts", "l_stmts", "suite_stmts", "come_from_opt")
 
 
@@ -246,7 +402,7 @@ def _only_return(node):
 
     def visit(n):
         kind = getattr(n, "kind", "")
-        if kind in ("return", "return_if_stmt"):
+        if kind in ("return", "return_if_stmt", MERGED_RETURN):
             found.append(n)
         elif kind in _GROUPS and not isinstance(n, Token):
             for c in n:
@@ -261,6 +417,12 @@ def _only_return(node):
 
 
 def _value(ret):
+    if ret.kind == MERGED_RETURN:
+        # already merged: a conditional expression ("A if c else B if d
+        # else C")
+        from uncompyle6.semantics.pysource import SyntaxTree
+
+        return SyntaxTree(MERGED_VALUE, list(ret))
     expr = ret[0]
     return expr[0] if expr == "return_expr" and len(expr) == 1 else expr
 
@@ -281,15 +443,23 @@ def _merged(cond, ret_a, ret_b):
 
 def merge_conditional_returns(walker, node) -> None:
     """Under line layout, rewrite "if c: return A" + "return B" that were one
-    "return A if c else B" (see MERGED_RETURN), throughout a function body."""
+    "return A if c else B" (see MERGED_RETURN), throughout a function body.
+    Innermost first, so that "return A if c else B if d else C" (if c:
+    return A / if d: return B / return C) nests."""
     if not walker.line_mode or isinstance(node, Token):
         return
     walker.TABLE_DIRECT.setdefault(MERGED_RETURN, MERGED_RETURN_TEMPLATE)
-    i = 0
-    while i < len(node):
+    walker.TABLE_DIRECT.setdefault(MERGED_VALUE, MERGED_VALUE_TEMPLATE)
+    from uncompyle6.semantics.consts import PRECEDENCE
+
+    PRECEDENCE.setdefault(MERGED_VALUE, PRECEDENCE["if_exp"])
+    for child in node:
+        merge_conditional_returns(walker, child)
+    i = len(node) - 1
+    while i >= 0:
         child = node[i]
         if isinstance(child, Token):
-            i += 1
+            i -= 1
             continue
         inner = child
         while inner.kind in ("sstmt", "stmt") and len(inner) == 1:
@@ -299,7 +469,7 @@ def merge_conditional_returns(walker, node) -> None:
             merged = _merged(inner[0], _only_return(inner[1]), _only_return(inner[-1]))
         if merged is not None:
             node[i] = merged
-            i += 1
+            i -= 1
             continue
         if i + 1 < len(node):
             # the if may be the last statement of a list before the return
@@ -318,8 +488,46 @@ def merge_conditional_returns(walker, node) -> None:
                 if merged is not None:
                     box[j] = merged
                     del node[i + 1]
-        merge_conditional_returns(walker, child)
-        i += 1
+                    if box is node:
+                        continue  # the merged one may merge with an if before
+        i -= 1
+
+
+def _last_offset(node):
+    best = None
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, Token):
+            off = _int_offset(n)
+            if off is not None and (best is None or off > best):
+                best = off
+        elif n is not None:
+            stack.extend(n)
+    return best
+
+
+def _jump_follows(node, raw) -> bool:
+    """Whether an unconditional jump comes right after node's last
+    instruction in the bytecode (the tree may not show it)."""
+    end = _last_offset(node)
+    if end is None or end >= len(raw):
+        return False
+    nxt = end + (3 if raw[end] >= 90 else 1)
+    return nxt < len(raw) and raw[nxt] in (110, 113)  # JUMP_FORWARD, JUMP_ABSOLUTE
+
+
+def _jumps_following(node, raw) -> int:
+    """How many unconditional jumps come right after node's last
+    instruction in the bytecode."""
+    end = _last_offset(node)
+    if end is None or end >= len(raw):
+        return 0
+    nxt, n = end + (3 if raw[end] >= 90 else 1), 0
+    while nxt < len(raw) and raw[nxt] in (110, 113):  # JUMP_FORWARD, JUMP_ABSOLUTE
+        n += 1
+        nxt += 3
+    return n
 
 
 def _jumps(node) -> bool:
@@ -327,6 +535,8 @@ def _jumps(node) -> bool:
     else, which the optimizer keeps when something jumps to it."""
     if isinstance(node, Token):
         return node.kind.startswith(("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK"))
+    if node.kind.startswith(("for", "while", "if", "elif", "try", "with", "except")):
+        return False  # its own jumps, not this block's
     return any(_jumps(c) for c in node)
 
 
@@ -345,6 +555,7 @@ def flatten_returning_else(walker, ast, code) -> None:
     from uncompyle6.semantics.final_else import (
         TEMPLATES, fix_final_else, last_else_split,
     )
+    raw = bytearray(code.co_code)
     from uncompyle6.semantics.pysource import SyntaxTree
 
     def is_list(node):
@@ -362,7 +573,33 @@ def flatten_returning_else(walker, ast, code) -> None:
             return out
         return [node]
 
-    def visit(node, then_jump=False):
+    def child_ends(node, i, ends):
+        """How many blocks that close with a jump end where node's child i
+        ends: an if's body ends in its jump (over the else, or to the if's
+        end); a list's last statement ends where the list does."""
+        child = node[i]
+        rest = [
+            c for c in node[i + 1:]
+            if not isinstance(c, Token) and not c.kind.lower().startswith(("come_from", "jmp", "jump"))
+        ]
+        kind = node.kind
+        if kind == "_ifstmts_jump":
+            return ends  # the if's body (ifstmt counted its jump)
+        if kind.startswith(("if", "elif")):
+            if i == 0:
+                return 0  # the test
+            if rest:
+                return 1  # a then body before an else
+            has_else = (
+                ("else" in kind and not kind.endswith("noelse"))
+                or kind.startswith(("ifelif", "elif"))
+            )
+            return ends if has_else else ends + 1
+        if is_list(node) or kind in _GROUPS or kind in ("else_suite", "else_suitec"):
+            return 0 if rest else ends
+        return 0
+
+    def visit(node, then_jump=False, ends=0):
         """then_jump: an unconditional jump follows node's last statement (an
         enclosing if's jump over its else, a loop's jump back). Flattening an
         if/else there would let the optimizer drop that jump: the if's own
@@ -380,7 +617,7 @@ def flatten_returning_else(walker, ast, code) -> None:
                 _jumps(following) if isinstance(following, Token)
                 else then_jump if following is None
                 else False
-            )
+            ) or _jump_follows(child, raw)
             inner = child
             while inner.kind in ("sstmt", "stmt") and len(inner) == 1:
                 inner = inner[0]
@@ -397,7 +634,7 @@ def flatten_returning_else(walker, ast, code) -> None:
                     # that is a later one
                     found = last_else_split(items, allow_compound=True)
                     if found is None or found[0] == 0:
-                        visit(child, child_then_jump)
+                        visit(child, child_then_jump, child_ends(node, i, ends))
                         i += 1
                         continue
                     k, new = found
@@ -407,13 +644,40 @@ def flatten_returning_else(walker, ast, code) -> None:
                 visit(flat)
                 i += 1
                 continue
-            visit(child, child_then_jump)
+            visit(child, child_then_jump, child_ends(node, i, ends))
             i += 1
+        # After a return the optimizer drops the first jump unless something
+        # jumps to it: of the jumps closing the blocks that end there, one
+        # goes, but none when the return ends an if's else (the then block's
+        # own jump, dropped, targeted it). As many jumps as blocks ending
+        # there, then: the statements ending there were an if's else block.
+        if (
+            is_list(node)
+            and node.kind not in ("sstmt", "stmt")
+            and all(not isinstance(c, Token) for c in node)
+        ):
+            items = statements(node)
+            n_jumps = _jumps_following(items[-1], raw) if items else 0
+            if n_jumps and n_jumps >= ends:
+                found = last_else_split(items, allow_compound=True)
+                if found is not None:
+                    k, new = found
+                    node[:] = items[:k] + [new]
+                    walker.TABLE_DIRECT.update(TEMPLATES)
 
     visit(ast)
     # the function's own statements in one list, for fix_final_else
     ast[:] = statements(ast) if ast.kind == "stmts" else list(ast)
-    fix_final_else(walker, ast, code, allow_compound=True)
+    def else_fits(if_node, rest):
+        """Whether a line is free for "else:" between the if's block and
+        rest (unknown lines: assume so)."""
+        then_end = _max_line(if_node[1], None)
+        start = node_line(rest[0]) if rest else None
+        return not then_end or start is None or start > then_end + 1
+
+    fix_final_else(walker, ast, code, allow_compound=True, fits=else_fits)
+    from uncompyle6.semantics.final_else import chain_elifs
+    chain_elifs(walker, ast)
 
 
 class LineLayout:
@@ -467,10 +731,59 @@ class LineLayout:
     def _at_line_start(self) -> bool:
         return self.pending_newlines > 0 or self._ll["bol"]
 
+    def n_with_multi(self, node):
+        """"with a as x, b as y:": each item a with's head, then the body."""
+        self.template_engine(("%|with ",), node)
+        for k, item in enumerate(node[:-1]):
+            if k:
+                self.write(", ")
+            self.preorder(item[0])
+            if item.kind == "with_as":
+                self.write(" as ")
+                self.preorder(item[2])
+        self.println(":")
+        self.indent_more()
+        self.preorder(node[-1])
+        self.indent_less()
+        self.prune()
+
+    def n_if0_yield(self, node):
+        """"if 0: yield": a generator whose only yield is dead code."""
+        self.template_engine(("%|if 0:\n",), node)
+        self.indent_more()
+        self.write(self.indent, "yield None" if getattr(node, "_yield_none", False) else "yield")
+        self.println()
+        self.indent_less()
+        self.prune()
+
+    def n_del_multi(self, node):
+        """"del a, b, ...": the targets, each rendered as its own del."""
+        # placed first, so that each target renders from the right line
+        self.template_engine(("%|del ",), node)
+        for k, item in enumerate(node):
+            if k:
+                self.write(", ")
+            text = self.traverse(item, indent="").strip()
+            self.write(text[4:] if text.startswith("del ") else text)
+        self.println()
+        self.prune()
+
     def _pass_line(self, node):
         """pass compiles to nothing, so its line entry lands on the next
         instruction: when that is the jump closing its block (an except
-        clause's jump out, a loop's jump back), the jump's line is pass's."""
+        clause's jump out, a loop's jump back), the jump's line is pass's.
+        When that jump has none, pass shares the line before (the header's,
+        "if c: pass")."""
+        t = self._pass_next_jump(node)
+        if t is None:
+            return None
+        line = getattr(t, "_lineset", None)
+        if line is None and self._ll.get("last") == ":":
+            return self.written_line()
+        return line
+
+    def _pass_next_jump(self, node):
+        """The jump closing pass's block, if pass is the last thing in it."""
         child = node
         for anc in reversed(self._ancestors):
             if anc is node:
@@ -482,7 +795,7 @@ class LineLayout:
                 nxt = anc[idx + 1]
                 t = nxt if isinstance(nxt, Token) else first_token(nxt)
                 if isinstance(t, Token) and t.kind.startswith(("JUMP_", "CONTINUE")):
-                    return getattr(t, "_lineset", None)
+                    return t
                 return None
             child = anc
         return None
@@ -569,6 +882,8 @@ class LineLayout:
                 block = anc
             elif block is not None:
                 break
+            else:
+                return True  # node is its block (an if body that is only pass)
         if block is None:
             return True
         return _max_line(block, node) <= line
@@ -647,6 +962,28 @@ class LineLayout:
     # own (their handlers place them) rather than continuation lines.
     STATEMENT_PARTS = frozenset(("import_cont", "imports_cont"))
 
+    def _late_operator(self, node):
+        """(first token, its line) when node, a binary operation, starts on a
+        recorded line that code inside its left operand starts before: the
+        line is this operator's (Python 2 gives a chained operation its later
+        operator's line), so the operand starts earlier."""
+        if self._at_line_start():
+            return None
+        t = first_token(node)
+        line = getattr(t, "_lineset", None)
+        if line is None or line <= self.written_line():
+            return None
+        inner = _min_code_line(node[0])
+        if inner is None or inner >= line:
+            return None
+        return t, line
+
+    def continue_to_line(self, line) -> None:
+        """Mid-statement: go to line, if it is later."""
+        n = line - self.written_line()
+        if n > 0 and not self._at_line_start():
+            self._raw_write(" \\\n" * n + self.indent + "    ")
+
     def continue_to(self, node) -> None:
         """Mid-statement: if node starts a later recorded line, go there."""
         if not self.line_mode or self._at_line_start():
@@ -665,6 +1002,11 @@ class LineLayout:
             line = node_line(node)
         if line is None:
             return
+        spine = node
+        while not isinstance(spine, Token) and hasattr(spine, "kind") and len(spine):
+            if spine.kind == "bin_op" and self._late_operator(spine) is not None:
+                return  # the line is a later operator's (n_bin_op)
+            spine = spine[0]
         n = line - self.written_line()
         if n > 0 and os.environ.get("LL_DEBUG"):
             import sys, traceback

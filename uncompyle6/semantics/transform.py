@@ -54,7 +54,19 @@ def is_docstring(node, version, co_consts):
         doc_load = "LOAD_CONST"
     else:
         doc_load = "LOAD_STR"
-    return node == ASSIGN_DOC_STRING(co_consts[0], doc_load)
+    if not node == ASSIGN_DOC_STRING(co_consts[0], doc_load):
+        return False
+    if version < (3, 0):
+        # a docstring is the first statement: at offset 0, or 6 after a
+        # class's own "__module__ = __name__". Later, "__doc__ = ..." was
+        # written as an assignment.
+        try:
+            offset = node[0][0].offset
+        except (AttributeError, IndexError, TypeError):
+            return True
+        if isinstance(offset, int) and offset > 6:
+            return False
+    return True
 
 
 def is_not_docstring(call_stmt_node) -> bool:
@@ -162,6 +174,13 @@ class TreeTransform(GenericASTTraversal, object):
             ):
                 return node
             stmts = ifstmts_jump[0]
+            if self.version < (3, 0) and any(
+                isinstance(t, Token) and t.kind in ("JUMP_FORWARD", "JUMP_ABSOLUTE")
+                for t in ifstmts_jump[1:]
+            ):
+                # The compiler closes an if body with a jump, even after a
+                # raise; an assert has none. This was an if.
+                return node
         else:
             # iflaststmtl works this way
             stmts = node[1]
@@ -274,6 +293,25 @@ class TreeTransform(GenericASTTraversal, object):
 
     # preprocess is used for handling chains of
     # if elif elif
+    @staticmethod
+    def _elif_else(node, inner) -> bool:
+        """Whether "else: if c: <returns> ..." must be "elif c: <returns>
+        else: ...": the inner if starts right after the then block's last
+        line, leaving none for "else:"."""
+        from uncompyle6.semantics.final_else import ends_in_return
+        from uncompyle6.semantics.linelayout import _max_line, node_line
+
+        if inner.kind != "ifstmt" or len(inner) < 2:
+            return False
+        body = inner[1]
+        if body.kind == "_ifstmts_jump" and len(body):
+            body = body[0]
+        if not ends_in_return(body):
+            return False
+        if_line = node_line(inner)
+        then_last = _max_line(node[1], None)
+        return bool(if_line and then_last and if_line <= then_last + 1)
+
     def n_ifelsestmt(self, node, preprocess=False):
         """
         Transformation involving if..else statements.
@@ -298,6 +336,7 @@ class TreeTransform(GenericASTTraversal, object):
 
         n = else_suite[0]
         old_stmts = None
+        elif_split = False
         else_suite_index = 1
 
         len_n = len(n)
@@ -325,8 +364,13 @@ class TreeTransform(GenericASTTraversal, object):
         ):
             if len_n > 1 and n[0].kind != "ifpoplaststmtl":
                 # "else: if ...: ..." with more statements after the if in the
-                # else block: not an elif (the rest would leave the else)
-                return node
+                # else block: not an elif (the rest would leave the else),
+                # unless no line is free for the "else:" and the if returns:
+                # then it was "elif c: <returns> else: <rest>"
+                if not self._elif_else(node, n[0]):
+                    return node
+                old_stmts = n
+                elif_split = True
             n = n[0]
             if n.kind == "ifpoplaststmtl":
                 old_stmts = n[2]
@@ -370,7 +414,7 @@ class TreeTransform(GenericASTTraversal, object):
                 n.kind = "elifelifstmt"
             elif n.kind in ("ifelsestmt", "ifelsestmtc", "ifelsestmtl"):
                 n.kind = "elifelsestmt"
-        if not preprocess:
+        if not preprocess or elif_split:
             if old_stmts:
                 if n.kind == "elifstmt":
                     trailing_else = SyntaxTree("stmts", old_stmts[1:])

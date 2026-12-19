@@ -1278,6 +1278,12 @@ class SourceWalker(
                 return
             self.text = self.traverse(ast, is_lambda=is_lambda, bol=not is_lambda)
             if self.line_mode and not is_lambda:
+                own = getattr(self, "module_globals", None)
+                if own and old_name is None:
+                    placed = linelayout.place_module_global(self.text, sorted(own))
+                    if placed is not None:
+                        self.text = placed
+                        self.module_globals_placed = True
                 # as is: write() would fold the leading newlines that place
                 # the first statement
                 self._raw_write(self.text)
@@ -1357,7 +1363,8 @@ class SourceWalker(
                     if (
                         load_const.kind == "LOAD_CONST"
                         and load_const.linestart is None
-                        and load_const.attr is None
+                        # Python 2 tokens hold the co_consts index in attr
+                        and (load_const.attr is None or load_const.pattr is None)
                     ):
                         # Delete LOAD_CONST (None) RETURN_VALUE
                         del tokens[-2:]
@@ -1388,8 +1395,20 @@ class SourceWalker(
         self.maybe_show_tree(transform_tree, phase="after")
 
         del ast  # Save memory
+        if self.version[:2] == (2, 7) and not self.is_pypy:
+            from uncompyle6.semantics.final_else import fix_try_else
+
+            fix_try_else(transform_tree)
+            from uncompyle6.semantics.final_else import fix_if_else
+
+            fix_if_else(self, transform_tree)
         if self.line_mode:
             linelayout.restore_trailing_pass(transform_tree)
+            linelayout.join_del_targets(transform_tree)
+            linelayout.join_with_items(transform_tree)
+            from uncompyle6.semantics.final_else import chain_elifs
+
+            chain_elifs(self, transform_tree)
         return transform_tree
 
     def _get_mapping(self, node):
@@ -1529,6 +1548,21 @@ def code_deparse(
         COMPILER_FLAG_BIT["FUTURE_UNICODE_LITERALS"] & co.co_flags != 0
     )
 
+    # Global names in the module's own code (LOAD_GLOBAL there, not
+    # LOAD_NAME) come from a module-level "global" statement, which compiles
+    # to nothing (see place_module_global).
+    own = set()
+    if co.co_name == "<module>" and version < (3, 0):
+        stack = [deparsed.ast]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, SyntaxTree):
+                stack.extend(n)
+            elif getattr(n, "kind", None) in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"):
+                own.add(n.pattr)
+    deparsed.module_globals = own
+    deparsed.module_globals_placed = False
+
     # What we've been waiting for: Generate source from Syntax Tree!
     deparsed.gen_source(
         deparsed.ast,
@@ -1538,7 +1572,10 @@ def code_deparse(
         debug_opts=debug_opts,
     )
 
-    for g in sorted(deparsed.mod_globs):
+    own = deparsed.module_globals
+    if own and not deparsed.module_globals_placed:
+        deparsed.write("global %s\n" % ", ".join(sorted(own)))
+    for g in sorted(deparsed.mod_globs - own):
         deparsed.write("# global %s ## Warning: Unused global\n" % g)
 
     if deparsed.ast_errors:

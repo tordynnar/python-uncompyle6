@@ -44,6 +44,7 @@ def first_explicit_none(code, version, is_pypy=False):
     first_use = {}
     none_loads = []
     i, n = 0, len(co)
+    handlers = set()
     while i < n:
         op = co[i]
         name = opc.opname[op]
@@ -53,9 +54,13 @@ def first_explicit_none(code, version, is_pypy=False):
                 first_use.setdefault(arg, i)
             elif name == "LOAD_CONST" and arg == none_const:
                 none_loads.append(i)
+            elif name in ("SETUP_FINALLY", "SETUP_WITH"):
+                handlers.add(i + 3 + arg)
             i += 3
         else:
             i += 1
+    # a try/finally's or with's own None, right before its handler
+    none_loads = [o for o in none_loads if o + 3 not in handlers]
     k = code.co_names.index("None")
     before = [first_use[j] for j in range(k) if j in first_use]
     after = [first_use[j] for j in range(k + 1, len(code.co_names)) if j in first_use]

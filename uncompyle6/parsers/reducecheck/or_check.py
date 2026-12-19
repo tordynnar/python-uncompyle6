@@ -38,6 +38,16 @@ def or_check(self, lhs, n, rule, ast, tokens, first, last):
         last_token = tokens[last]
         last_token_offset = last_token.off2int()
 
+        if self.version[:2] == (2, 7) and expr_jt == "expr_jt" and jump_true == "POP_JUMP_IF_TRUE":
+            # "a or b" jumping on a, POP_JUMP_IF_TRUE: a test, so b ends at
+            # the test's own jump (or, where the optimizer threaded a value
+            # "or", at an and/or's jump)
+            k = last
+            while k < n and tokens[k].kind.startswith("COME_FROM"):
+                k += 1
+            if k < n and not tokens[k].kind.startswith(("POP_JUMP_IF", "JUMP_IF_")):
+                return True
+
         # FIXME: use instructions for all of this
         if jmp_true_target < first_offset:
             return False

@@ -246,7 +246,14 @@ class Scanner2(Scanner):
 
             if have_pop_jump and self.code[i + 3] == self.opc.LOAD_GLOBAL:
                 if names[self.get_argument(i + 3)] == "AssertionError":
-                    self.load_asserts.add(i + 3)
+                    # An assert jumps to just past its RAISE_VARARGS; "if not
+                    # c: raise AssertionError(...)" past the jump closing the
+                    # if body, which the compiler adds after the raise.
+                    target = self.get_target(i)
+                    if self.is_pypy or (
+                        target >= 3 and self.code[target - 3] == self.opc.RAISE_VARARGS
+                    ):
+                        self.load_asserts.add(i + 3)
 
         # Get jump targets
         # Format: {target offset: [jump offsets]}
@@ -1021,6 +1028,19 @@ class Scanner2(Scanner):
                             for j in jump_ifs:
                                 if target == self.get_target(j):
                                     if self.lines[j].next == j + 3 and last_jump_good:
+                                        rest = [
+                                            k for k in jump_ifs
+                                            if k > j and self.get_target(k) == target
+                                        ]
+                                        if (
+                                            len(rest) == 1
+                                            and code[rest[0] - 1] == self.opc.UNARY_NOT
+                                            and not getattr(self, "unoptimized", False)
+                                        ):
+                                            # the rest would be a lone "if not x",
+                                            # whose not the optimizer folds into
+                                            # the jump: the condition goes on
+                                            break
                                         fix = j
                                         break
                                 else:

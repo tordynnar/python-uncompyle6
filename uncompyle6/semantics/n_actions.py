@@ -117,6 +117,27 @@ class NonterminalActions:
 
     def n_bin_op(self, node: SyntaxTree):
         """bin_op (formerly "binary_expr") is the Python AST BinOp"""
+        late = self._late_operator(node) if self.line_mode else None
+        if late is not None:
+            # Python 2 gives a chained operation the line of its later
+            # operator: the line entry on the left operand's first instruction
+            # is this operator's, as code inside the operand that starts on
+            # an earlier line shows
+            token, line = late
+            del token._lineset
+            try:
+                self.preorder(node[0])
+            finally:
+                token._lineset = line
+            self.continue_to_line(line)
+            self.write(" ")
+            self.preorder(node[-1])
+            self.write(" ")
+            self.prec -= 1
+            self.preorder(node[1])
+            self.prec += 1
+            self.prune()
+            return
         self.preorder(node[0])
         self.write(" ")
         self.preorder(node[-1])
@@ -330,7 +351,13 @@ class NonterminalActions:
                     sep += "\n" + next_indent
 
                 line_len += len(sep) + len(str(value)) + 1
-                self.write(sep, value)
+                lines = getattr(elem, "_linelist", None) if self.line_mode else None
+                if lines and len(lines) > 1 and isinstance(elem.pattr, tuple) and elem.optype == "const":
+                    # a folded tuple that spanned lines: on those lines
+                    self.write(sep)
+                    self.pp_tuple_lines(elem.pattr, lines)
+                else:
+                    self.write(sep, value)
                 sep = ", "
         self.write(endchar)
         self.indent_less(INDENT_PER_LEVEL)
@@ -660,6 +687,20 @@ class NonterminalActions:
         if n == "LOAD_CONST" and repr(n.pattr)[0] == "-":
             self.prec = 6
 
+        folded = n == "LOAD_CONST" and isinstance(n.pattr, FoldedConst) and n.pattr.prec is not None
+        if folded and not (self.line_mode and getattr(n, "_linelist", None)):
+            self.prec = n.pattr.prec
+            self._folded_in_expr = True
+            if p < self.prec:
+                self.write("(")
+                self.preorder(node[0])
+                self.write(")")
+            else:
+                self.preorder(node[0])
+            self._folded_in_expr = False
+            self.prec = p
+            self.prune()
+
         # print("XXX", n.kind, p, "<", self.prec)
         # print(self.f.getvalue())
 
@@ -709,6 +750,13 @@ class NonterminalActions:
                 pass
         else:
             code_index = -5
+            if self.line_mode:
+                # the element starts the genexpr's own first line
+                from uncompyle6.semantics.linelayout import _code_firstlineno
+
+                first = _code_firstlineno(node)
+                if first is not None:
+                    self.continue_to_line(first)
             self.comprehension_walk(node, iter_index=iter_index, code_index=code_index)
         self.write(")")
         self.prune()
@@ -777,7 +825,7 @@ class NonterminalActions:
         relative_path_index = 0
         if self.version >= (2, 5):
             if node[relative_path_index].pattr > 0:
-                node[2].pattr = ("." * node[relative_path_index].attr) + node[2].pattr
+                node[2].pattr = ("." * node[relative_path_index].pattr) + node[2].pattr
             if self.version > (2, 7):
                 if isinstance(node[1].pattr, tuple):
                     imports = node[1].pattr
@@ -1040,8 +1088,73 @@ class NonterminalActions:
             self.println()
             self.prune()  # stop recursing
 
+    def _comp27(self, node) -> bool:
+        """A Python 2.7 set or dict comprehension: its body, then each of
+        its for and if clauses in order. False if the code's tree is not the
+        expected one."""
+        tree = self.get_comprehension_function(node, 0)
+        while (
+            not isinstance(tree, Token)
+            and tree.kind not in ("set_comp_func", "dict_comp_func")
+            and len(tree) >= 1
+        ):
+            tree = tree[0]
+        if isinstance(tree, Token) or tree.kind not in ("set_comp_func", "dict_comp_func"):
+            return False
+        if len(tree) < 5 or tree[3] != "store" or tree[4] != "comp_iter":
+            return False
+        clauses, body, it = [], None, tree[4]
+        while it == "comp_iter":
+            c = it[0]
+            if c == "comp_for" and len(c) >= 4:
+                clauses.append(("for", c[2], c[0]))
+                it = c[3]
+            elif c in ("comp_if", "comp_if_not"):
+                clauses.append((c.kind, c[0], None))
+                it = c[2]
+            elif c == "comp_body":
+                body = c
+                break
+            else:
+                return False
+        if body is None:
+            return False
+        p = self.prec
+        self.prec = PRECEDENCE["lambda_body"] - 1
+        self.preorder(body[0])
+        self.write(" for ")
+        self.preorder(tree[3])
+        self.write(" in ")
+        self.preorder(node[2])
+        for kind, a, b in clauses:
+            if kind == "for":
+                self.write(" for ")
+                self.preorder(a)
+                self.write(" in ")
+                self.preorder(b)
+            elif kind == "comp_if":
+                self.write(" if ")
+                self.preorder(a)
+            else:
+                self.write(" if not ")
+                self.prec = PRECEDENCE["unary_not"]
+                self.preorder(a)
+                self.prec = PRECEDENCE["lambda_body"] - 1
+        self.prec = p
+        return True
+
     def n_set_comp(self, node):
         self.write("{")
+        if (
+            self.version[:2] == (2, 7)
+            and node[0] in ("LOAD_SETCOMP", "LOAD_DICTCOMP")
+            and len(node) > 2
+            and node[2] == "expr"
+            and self._comp27(node)
+        ):
+            self.write("}")
+            self.prune()
+            return
         if node[0] in ["LOAD_SETCOMP", "LOAD_DICTCOMP"]:
             if self.version == (3, 0):
                 if len(node) >= 6:
@@ -1129,9 +1242,22 @@ class NonterminalActions:
 
     n_unpack_w_parens = n_unpack
 
+    def _written_none(self, expr) -> bool:
+        """Whether expr's LOAD_CONST None is the one the source wrote out
+        (return_none, as a set of offsets: see explicit_none)."""
+        chosen = self.return_none
+        if not isinstance(chosen, (set, frozenset)):
+            return False
+        while not isinstance(expr, Token) and len(expr):
+            expr = expr[0]
+        return getattr(expr, "offset", None) in chosen
+
     def n_yield(self, node):
         if node != SyntaxTree("yield", [NONE, Token("YIELD_VALUE")]):
             self.template_engine(("yield %c", 0), node)
+        elif self._written_none(node[0]):
+            # the source's written None (co_names has it): "yield None"
+            self.write("yield None")
         elif self.version <= (2, 4):
             # Early versions of Python don't allow a plain "yield"
             self.write("yield None")
@@ -1148,6 +1274,9 @@ class NonterminalActions:
             # a constant the Python 2 optimizer folded: print what it came from
             if self.line_mode and getattr(node, "_linelist", None):
                 self.folded_lines(data.parts, node._linelist)
+            elif getattr(self, "_folded_in_expr", False):
+                # n_expr has parenthesised it as its precedence needs
+                self.write(data.text)
             else:
                 self.write("(%s)" % data.text)
         elif isinstance(data, float):

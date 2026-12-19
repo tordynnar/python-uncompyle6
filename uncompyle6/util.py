@@ -61,6 +61,11 @@ def better_repr(v, version, unicode_literals: bool = False):
             return "-0.0"
         return repr(v)
     elif isinstance(v, complex):
+        if version < (3, 0) and v.real == 0.0 and not is_negative_zero(v.real):
+            # an imaginary literal; any other complex is a fold (unfold)
+            if str(v.imag) in ("inf", "-inf", "nan"):
+                return "%sj" % better_repr(v.imag, version)
+            return repr(v)
         real = better_repr(v.real, version)
         imag = better_repr(v.imag, version)
         # FIXME: we could probably use repr() in most cases

@@ -13,6 +13,26 @@ def tryelsestmt(self, lhs, n, rule, ast, tokens, first, last):
 
     except_handler = ast[3]
 
+    if self.version[:2] == (2, 7) and len(ast) > 4:
+        # the except clauses jump past the else block: one that lands inside
+        # it ends the else there, so this else runs too far
+        from uncompyle6.semantics.final_else import _clause_exits, _first_offset
+
+        else_start = _first_offset(ast[4])
+        offsets = []
+        stack = [ast[4]]
+        while stack:
+            t = stack.pop()
+            if isinstance(t, SyntaxTree):
+                stack.extend(t)
+            elif isinstance(getattr(t, "offset", None), int):
+                offsets.append(t.offset)
+        end = max(offsets) if offsets else None
+        if else_start is not None and end is not None:
+            for t in _clause_exits(except_handler):
+                if else_start < t < end:
+                    return True
+
     if except_handler == "except_handler_else":
         except_handler = except_handler[0]
     if except_handler == "except_handler":

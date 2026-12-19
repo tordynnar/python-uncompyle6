@@ -41,6 +41,10 @@ from uncompyle6.semantics.helper import (
 from uncompyle6.semantics.parser_error import ParserError
 
 
+def _raw(b) -> bytes:
+    return b.encode("latin-1") if isinstance(b, str) else bytes(b)
+
+
 def make_function2(self, node, is_lambda, nested=1, code_node=None):
     """
     Dump function definition, doc string, and function body.
@@ -206,8 +210,22 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
             self.write(", ")
         self.write("**%s" % code.co_varnames[argc + kw_pairs])
 
+    # A body that was only a docstring, which CCP's build strips (as -OO
+    # does): no instruction but the implicit return, and no line entry, which
+    # no other body (pass, return) reproduces under a decorator.
+    stripped_doc = (
+        self.line_mode
+        and not is_lambda
+        and not code.co_lnotab
+        and _raw(code.co_code) == b"d\x00\x00S"
+        and code.co_consts[:1] == (None,)
+    )
     if is_lambda:
         self.write(": ")
+    elif stripped_doc:
+        self.write('): ""')
+        self.println()
+        return
     else:
         self.println("):")
 
@@ -239,6 +257,23 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
         for g in sorted((all_globals & self.mod_globs) | globals):
             self.println(self.indent, "global ", g)
     self.mod_globs -= all_globals
+    if (
+        self.line_mode
+        and code.co_flags & 0x20
+        and _raw(code.co_code) == b"d\x00\x00S"
+        and code.co_lnotab
+    ):
+        # A generator with no yield: "if 0: yield", whose dead block the
+        # compiler drops (the yield still makes it a generator); the if's
+        # line is the only line entry.
+        from uncompyle6.semantics.pysource import SyntaxTree as _Tree
+
+        marker = _Tree("if0_yield", [])
+        tab = code.co_lnotab
+        tab = tab.encode("latin-1") if isinstance(tab, str) else bytes(tab)
+        marker._ll_line = code.co_firstlineno + tab[1]
+        marker._yield_none = "None" in code.co_names
+        ast[:] = [_Tree("stmt", [marker])]
     fix_final_else(self, ast, code)
     merge_conditional_returns(self, ast)
     flatten_returning_else(self, ast, code)
@@ -246,8 +281,9 @@ def make_function2(self, node, is_lambda, nested=1, code_node=None):
     has_none = "None" in code.co_names
     # In a Python 2 generator "return None" is a SyntaxError: keep it bare there.
     rn = has_none and not find_none(ast) and not code.co_flags & 0x20
-    if self.version[:2] == (2, 7) and not code.co_flags & 0x20:
-        # 2.7: exactly the return whose None co_names shows was written out
+    if self.version[:2] == (2, 7):
+        # 2.7: exactly the return (or yield) whose None co_names shows was
+        # written out ("return None" cannot be in a generator)
         first = first_explicit_none(code, self.version, self.is_pypy)
         rn = frozenset([first] if first is not None else [])
     self.gen_source(

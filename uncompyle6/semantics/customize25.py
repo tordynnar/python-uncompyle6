@@ -47,16 +47,19 @@ def customize_for_version25(self, version):
     # are different. See test_fileio.py for an example that shows this.
     def tryfinallystmt(node):
         body = node[1][0]
-        if len(body) == 1:
+        inner = None
+        if body in ("try_except", "tryelsestmt"):
+            inner = body  # (fix_try_else put it there)
+        elif len(body) == 1:
             inner = body[0]
             while inner in ("sstmt", "stmt") and len(inner) == 1:
                 inner = inner[0]
-            # Under line layout, only when the source had one statement: the
-            # inner try then starts on the outer one's line.
-            if inner in ("try_except", "tryelsestmt") and (
-                not self.line_mode or node_line(inner) == node_line(node)
-            ):
-                inner.kind = "tf_" + inner.kind
+        # Under line layout, only when the source had one statement: the
+        # inner try then starts on the outer one's line (or has no entry).
+        if inner in ("try_except", "tryelsestmt") and (
+            not self.line_mode or node_line(inner) in (None, node_line(node))
+        ):
+            inner.kind = "tf_" + inner.kind
         self.default(node)
 
     self.n_tryfinallystmt = tryfinallystmt

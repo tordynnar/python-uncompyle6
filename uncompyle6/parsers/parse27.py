@@ -5,6 +5,7 @@
 from spark_parser import DEFAULT_DEBUG as PARSER_DEFAULT_DEBUG
 from xdis import next_offset
 
+from uncompyle6.parsers.treenode import SyntaxTree
 from uncompyle6.parser import PythonParserSingle, nop_func
 from uncompyle6.parsers.parse2 import Python2Parser
 from uncompyle6.parsers.reducecheck import (
@@ -111,6 +112,12 @@ class Python27Parser(Python2Parser):
         ret_and    ::= expr JUMP_IF_FALSE_OR_POP return_expr_or_cond COME_FROM
         ret_or     ::= expr JUMP_IF_TRUE_OR_POP return_expr_or_cond COME_FROM
         if_exp_ret ::= expr POP_JUMP_IF_FALSE expr RETURN_END_IF COME_FROM return_expr_or_cond
+
+        # "return a or b if c else d": the or jumps to the final return
+        stmt ::= return_if_exp_or
+        return_if_exp_or ::= expr POP_JUMP_IF_FALSE expr JUMP_IF_TRUE_OR_POP expr
+                             RETURN_END_IF come_froms return_expr RETURN_VALUE
+        sstmt ::= return_if_exp_or RETURN_LAST
 
         expr_jitop ::= expr JUMP_IF_TRUE_OR_POP
         or         ::= expr_jitop expr COME_FROM
@@ -278,13 +285,95 @@ class Python27Parser(Python2Parser):
         self.check_reduce["comp_if"] = "AST"
         self.check_reduce["if_exp_true"] = "tokens"
         self.check_reduce["whilestmt"] = "tokens"
+        self.check_reduce["while1elsestmt"] = "AST"
+        self.check_reduce["for"] = "tokens"
+        self.check_reduce["ifstmt"] = "AST"
+        # an if whose test is a lone "not x; POP_JUMP_IF_FALSE" (_lone_not_test),
+        # a "while 1" whose body's test leaves the loop: for the kinds not
+        # checked before, only those checks run (_own_checks_only)
+        self._own_checks_only = set()
+        if "while1stmt" not in self.check_reduce:
+            self.check_reduce["while1stmt"] = "tokens"
+            self._own_checks_only.add("while1stmt")
+        for kind in ("iflaststmt", "ifstmtl", "elifstmt", "ifelsestmtl",
+                     "ifelsestmtr", "elifelsestmt", "ifelifstmt", "elifelifstmt",
+                     "elifelsestmtr", "iflaststmtl", "ifelsestmt", "ifelsestmtc"):
+            if kind not in self.check_reduce:
+                self.check_reduce[kind] = "AST"
+                self._own_checks_only.add(kind)
 
         return
 
-    def reduce_is_invalid(self, rule, ast, tokens, first, last):
-        invalid = super(Python27Parser, self).reduce_is_invalid(
-            rule, ast, tokens, first, last
+    @staticmethod
+    def _test_jumps_inside(testexpr, tokens, last) -> bool:
+        """Whether an if's test jumps, when false, into the if's own body: the
+        statement runs past where its test's jump says it ends ("if a: if
+        b: x" followed by more, parsed with the more inside)."""
+        best = None
+        stack = [testexpr]
+        while stack:
+            t = stack.pop()
+            if isinstance(t, SyntaxTree):
+                stack.extend(t)
+            elif isinstance(getattr(t, "offset", None), int):
+                if best is None or t.offset > best.offset:
+                    best = t
+        if best is None or best.kind not in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE"):
+            return False
+        target = best.attr
+        if last >= len(tokens):
+            return False
+        end = tokens[last].off2int(prefer_last=False)
+        return best.offset < target < end
+
+    @staticmethod
+    def _lone_not_test(testexpr) -> bool:
+        """Whether an if's whole test is "not x" ending in POP_JUMP_IF_FALSE:
+        the peephole optimizer turns that pair into POP_JUMP_IF_TRUE, so it
+        only survives as part of an and-chain ("a and (not b and not c)")."""
+        if not isinstance(testexpr, SyntaxTree) or testexpr.kind != "testexpr" or not len(testexpr):
+            return False
+        test = testexpr[0]
+        if test.kind != "testfalse" or len(test) < 2:
+            return False
+        expr, jmp = test[0], test[1]
+        while isinstance(expr, SyntaxTree) and expr.kind == "expr" and len(expr) == 1:
+            expr = expr[0]
+        while isinstance(jmp, SyntaxTree) and len(jmp) == 1:
+            jmp = jmp[0]
+        return (
+            getattr(expr, "kind", "") == "unary_not"
+            and getattr(jmp, "kind", "") == "POP_JUMP_IF_FALSE"
         )
+
+    def reduce_is_invalid(self, rule, ast, tokens, first, last):
+        if rule[0] in getattr(self, "_own_checks_only", ()):
+            invalid = False
+        else:
+            invalid = super(Python27Parser, self).reduce_is_invalid(
+                rule, ast, tokens, first, last
+            )
+        if not invalid and rule[0] == "while1stmt" and rule[1] and rule[1][-1] == "pb_come_from":
+            # "while 1:" has no test: nothing in its body jumps, when false,
+            # to the POP_BLOCK that ends the loop (a "while c:" test does)
+            end = last - 1
+            while end > first and tokens[end] != "POP_BLOCK":
+                end -= 1
+            if tokens[end] == "POP_BLOCK":
+                pb = tokens[end].off2int()
+                for t in tokens[first:end]:
+                    if t.kind in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE") and t.attr == pb:
+                        return True
+        if (
+            not invalid
+            and ast is not None
+            and rule[0].startswith(("if", "elif"))
+            and rule[1]
+            and rule[1][0] == "testexpr"
+            and not getattr(self, "unoptimized", False)
+            and self._lone_not_test(ast[0])
+        ):
+            return True
 
         lhs = rule[0]
         n = len(tokens)
@@ -294,6 +383,53 @@ class Python27Parser(Python2Parser):
         last = min(last, n - 1)
         if invalid:
             return invalid
+
+        if lhs == "for" and tokens[first] == "SETUP_LOOP":
+            # a loop whose block reaches past its POP_BLOCK has an else
+            for k in range(last - 1, first, -1):
+                if tokens[k] == "POP_BLOCK":
+                    break
+            else:
+                return False
+            def target(t):
+                if t.kind in ("SETUP_LOOP", "JUMP_FORWARD"):
+                    return t.offset + 3 + t.attr
+                return t.attr
+
+            loop_end = target(tokens[first])
+            j = k + 1
+            while j < len(tokens) and tokens[j].kind.startswith("COME_FROM"):
+                j += 1
+            if j >= len(tokens):
+                return False
+            if not isinstance(tokens[j].offset, int):
+                return False
+            if loop_end <= tokens[k].offset + 1:
+                return False
+            # The optimizer threads the loop's end through jumps: where the
+            # loop's end and what follows its POP_BLOCK lead alike, no else.
+            by_offset = {t.offset: t for t in tokens if isinstance(t.offset, int)}
+
+            def final(off):
+                seen = set()
+                while off in by_offset and off not in seen:
+                    seen.add(off)
+                    t = by_offset[off]
+                    if t.kind not in ("JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACK"):
+                        break
+                    off = target(t)
+                return off
+
+            return final(loop_end) != final(tokens[j].offset)
+
+        if lhs == "while1elsestmt" and "POP_BLOCK" in rule[1]:
+            # "while 1:" ends only by break: nothing jumps to its POP_BLOCK.
+            # A test that does was the loop's own ("while c: ... else:").
+            pop_block = ast[rule[1].index("POP_BLOCK")]
+            for t in tokens[first:last]:
+                if t.kind.startswith(("POP_JUMP_IF", "JUMP_IF_")) and t.attr == pop_block.offset:
+                    return True
+            return False
 
         if rule == ("comp_if", ("expr", "jmp_false", "comp_iter")):
             jmp_false = ast[1]
@@ -323,6 +459,8 @@ class Python27Parser(Python2Parser):
                 or jump_target == next_offset(ast[-1].op, ast[-1].opc, ast[-1].offset)
             )
         elif rule == ("ifstmt", ("testexpr", "_ifstmts_jump")):
+            if ast is not None and self._test_jumps_inside(ast[0], tokens, last):
+                return True
             for i in range(last - 1, last - 4, -1):
                 t = tokens[i]
                 if t == "JUMP_FORWARD":

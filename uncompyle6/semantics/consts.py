@@ -368,6 +368,7 @@ TABLE_DIRECT = {
     "if_exp_lambda": ("%p if %c else %c", (2, "expr", 27), (0, "expr"), 4),
     "if_exp_true": ("%p if 1 else %c", (0, "expr", 27), 2),
     "if_exp_ret": ("%p if %p else %p", (2, 27), (0, 27), (-1, 27)),
+    "return_if_exp_or": ("%|return %p or %p if %p else %p\n", (2, 26), (4, 26), (0, 27), (7, 27)),
     "if_exp_not": (
         "%p if not %p else %p",
         (2, 27),
